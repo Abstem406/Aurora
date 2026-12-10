@@ -83,6 +83,9 @@ pub struct Prefs {
     /// Ask the compositor to blur the window background.
     #[serde(default = "yes")]
     pub window_blur: bool,
+    /// Frost the app content behind context menus and dialogs.
+    #[serde(default = "yes")]
+    pub blur_menus: bool,
     /// The player has seen the one-time notice for Steam-DRM games (how they
     /// start through a background Steam instance).
     #[serde(default)]
@@ -183,6 +186,7 @@ impl Default for Prefs {
             // Native blur is implemented for Wayland/X11 only; on Windows the
             // window stays opaque, so the option is neither shown nor enabled.
             window_blur: !cfg!(windows),
+            blur_menus: true,
             drm_host_ack: false,
             proton_override: None,
             proton_per_app: Default::default(),
@@ -416,6 +420,7 @@ impl SteamApp {
             cap_fps: prefs.cap_fps,
             lcd_subpixel: prefs.lcd_subpixel,
             window_blur: prefs.window_blur,
+            blur_menus: prefs.blur_menus,
             drm_host_ack: prefs.drm_host_ack,
             overlay_enabled: prefs.overlay_enabled,
             fps_counter: prefs.fps_counter,
@@ -1479,6 +1484,8 @@ impl eframe::App for SteamApp {
             self.prefs.scroll_speed = f.scroll_speed;
             self.prefs.smooth_scroll = f.smooth_scroll;
             self.prefs.cap_fps = f.cap_fps;
+            self.prefs.window_blur = f.window_blur;
+            self.prefs.blur_menus = f.blur_menus;
             if self.prefs.lcd_subpixel != f.lcd_subpixel {
                 self.prefs.lcd_subpixel = f.lcd_subpixel;
                 self.applied_fonts_key = None;
@@ -1843,7 +1850,7 @@ impl eframe::App for SteamApp {
             }
             crate::chrome::border(&ctx, &self.prefs.theme);
         }
-
+        ui::frost::paint(&ctx, self.prefs.blur_menus);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

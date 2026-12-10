@@ -96,8 +96,10 @@ pub struct AppFlags {
     pub cap_fps: bool,
     /// Linux: LCD subpixel text (off = grayscale antialiasing).
     pub lcd_subpixel: bool,
-    /// Frost the background behind context menus and dialogs.
+    /// Ask the compositor to blur the wallpaper behind the window.
     pub window_blur: bool,
+    /// Frost the app content behind context menus and dialogs.
+    pub blur_menus: bool,
     /// The one-time Steam-DRM launch notice has been shown and accepted.
     pub drm_host_ack: bool,
     /// Enable the in-game overlay.
@@ -607,12 +609,22 @@ fn accessibility(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
             },
         );
     }
+    ui.add_space(8.0);
+    row(
+        ui,
+        t!("Blur menus and dialogs"),
+        t!("Frost the covers and artwork behind context menus and dialogs. Off keeps the theme's transparency; the compositor can still blur the wallpaper."),
+        &mut |ui| {
+            ui.add(toggle(&mut f.blur_menus));
+        },
+    );
     let mut stored = flags.lock().unwrap();
     stored.scroll_speed = f.scroll_speed;
     stored.smooth_scroll = f.smooth_scroll;
     stored.cap_fps = f.cap_fps;
     stored.lcd_subpixel = f.lcd_subpixel;
     stored.window_blur = f.window_blur;
+    stored.blur_menus = f.blur_menus;
 }
 
 /// The interface size slider. Zooming rescales the slider itself, so a
