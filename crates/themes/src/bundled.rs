@@ -146,6 +146,19 @@ pub const BUNDLED_THEMES: &[BundledTheme] = &[
             },
         ],
     },
+    BundledTheme {
+        id: "frost-glass",
+        files: &[
+            BundledFile {
+                path: "README.md",
+                bytes: include_bytes!("../../../docs/examples/frost-glass/README.md"),
+            },
+            BundledFile {
+                path: "theme.toml",
+                bytes: include_bytes!("../../../docs/examples/frost-glass/theme.toml"),
+            },
+        ],
+    },
 ];
 
 /// Returns `true` if `id` is one of Aurora's bundled themes.
@@ -530,7 +543,7 @@ mod tests {
 
         let mut mgr = crate::ThemeManager::new(themes_dir.clone(), data_dir.clone());
         let report = mgr.sync_bundled_themes().unwrap();
-        assert_eq!(report.installed, vec!["adwaita", "steam-replica", "metro", "square"]);
+        assert_eq!(report.installed, vec!["adwaita", "steam-replica", "metro", "square", "frost-glass"]);
         assert!(report.updated.is_empty());
 
         mgr.scan();
@@ -571,6 +584,57 @@ mod tests {
             assert_eq!(parts.theme.radius, 0, "palette '{}' must keep radius = 0", choice.value);
         }
 
+        mgr.activate(Some("frost-glass")).unwrap();
+        let glass = mgr.resolved.as_ref().unwrap();
+        assert_eq!(glass.meta.id, "frost-glass");
+        assert!(glass.theme.bg.a() < 255, "the glass theme must be translucent");
+
+        // The Transparency slider drives the panel alpha: 0 % solid, 100 % clear.
+        let manifest = mgr.active_manifest().unwrap();
+        let mut solid = BTreeMap::new();
+        solid.insert("transparency".into(), crate::OptionValue::Number(0.0));
+        assert!(manifest.resolve_tokens(&solid).theme.bg.a() > 200, "0% must keep the solid-ish theme panels");
+        let mut clear = BTreeMap::new();
+        clear.insert("transparency".into(), crate::OptionValue::Number(1.0));
+        clear.insert("readability".into(), crate::OptionValue::Number(0.0));
+        assert_eq!(manifest.resolve_tokens(&clear).theme.bg.a(), 0);
+
+        // The Glass tint option recolours the panels without touching alpha.
+        let mut tint = BTreeMap::new();
+        tint.insert("tint".into(), crate::OptionValue::Text("#FF0000".into()));
+        let red = manifest.resolve_tokens(&tint).theme;
+        let [r, g, b, _] = red.bg.to_srgba_unmultiplied();
+        assert_eq!((r, g, b), (255, 0, 0));
+        let [r, g, b, _] = red.chrome.to_srgba_unmultiplied();
+        assert_eq!((r, g, b), (255, 0, 0));
+
+        // Per-panel and card/control transparency targets.
+        let mut panels = BTreeMap::new();
+        panels.insert("left".into(), crate::OptionValue::Number(1.0));
+        panels.insert("center".into(), crate::OptionValue::Number(1.0));
+        panels.insert("right".into(), crate::OptionValue::Number(1.0));
+        let p = manifest.resolve_tokens(&panels).theme;
+        assert!((p.glass_left - 1.0).abs() < f32::EPSILON);
+        assert!((p.glass_center - 1.0).abs() < f32::EPSILON);
+        assert!((p.glass_right - 1.0).abs() < f32::EPSILON);
+
+        let mut cards = BTreeMap::new();
+        cards.insert("cards".into(), crate::OptionValue::Number(1.0));
+        cards.insert("readability".into(), crate::OptionValue::Number(0.0));
+        assert_eq!(manifest.resolve_tokens(&cards).theme.surface.a(), 0);
+        let mut controls = BTreeMap::new();
+        controls.insert("controls".into(), crate::OptionValue::Number(1.0));
+        controls.insert("readability".into(), crate::OptionValue::Number(0.0));
+        assert_eq!(manifest.resolve_tokens(&controls).theme.raised.a(), 0);
+
+        // Readability wins over 100 % transparency for text-bearing panels.
+        let mut legible = BTreeMap::new();
+        legible.insert("transparency".into(), crate::OptionValue::Number(1.0));
+        legible.insert("readability".into(), crate::OptionValue::Number(0.5));
+        let legible_theme = manifest.resolve_tokens(&legible).theme;
+        assert!(legible_theme.bg.a() >= 127);
+        assert!(legible_theme.surface.a() >= 127);
+
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -607,7 +671,7 @@ mod tests {
         fs::write(data_dir.join("adwaita.json"), saved_opts).unwrap();
 
         let report = sync_bundled_themes(&themes_dir, &data_dir).unwrap();
-        assert_eq!(report.installed, vec!["steam-replica", "metro", "square"]);
+        assert_eq!(report.installed, vec!["steam-replica", "metro", "square", "frost-glass"]);
         assert_eq!(report.updated, vec!["adwaita"]);
 
         let updated_manifest = ThemeManifest::parse(
@@ -634,7 +698,7 @@ mod tests {
         fs::write(custom_dir.join("theme.toml"), custom_toml).unwrap();
 
         let report = sync_bundled_themes(&themes_dir, &data_dir).unwrap();
-        assert_eq!(report.installed, vec!["adwaita", "metro", "square"]);
+        assert_eq!(report.installed, vec!["adwaita", "metro", "square", "frost-glass"]);
         assert!(report.updated.is_empty());
         assert_eq!(
             fs::read_to_string(custom_dir.join("theme.toml")).unwrap(),
