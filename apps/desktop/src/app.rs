@@ -76,6 +76,9 @@ pub struct Prefs {
     /// monitors (Settings > Accessibility).
     #[serde(default)]
     pub cap_fps: bool,
+    /// Ask the compositor to blur the window background.
+    #[serde(default = "yes")]
+    pub window_blur: bool,
     /// The player has seen the one-time notice for Steam-DRM games (how they
     /// start through a background Steam instance).
     #[serde(default)]
@@ -172,6 +175,9 @@ impl Default for Prefs {
             scroll_speed: 2.0,
             smooth_scroll: true,
             cap_fps: false,
+            // Native blur is implemented for Wayland/X11 only; on Windows the
+            // window stays opaque, so the option is neither shown nor enabled.
+            window_blur: !cfg!(windows),
             drm_host_ack: false,
             proton_override: None,
             proton_per_app: Default::default(),
@@ -289,6 +295,8 @@ pub struct SteamApp {
     applied_fonts_key: Option<String>,
     bg_tex: Option<(PathBuf, egui::TextureWrapMode, egui::TextureHandle)>,
     logo_tex: Option<(PathBuf, egui::TextureWrapMode, egui::TextureHandle)>,
+    /// Native compositor blur for the window's transparent background.
+    window_blur: Option<crate::window_effects::Blur>,
     last_hot_reload_check: f64,
     native_appearance: Option<themes::native::NativeAppearanceWatcher>,
     applied_native_artwork: Option<Arc<ui::native_style::NativeControlArtwork>>,
@@ -400,6 +408,7 @@ impl SteamApp {
             scroll_speed: prefs.scroll_speed,
             smooth_scroll: prefs.smooth_scroll,
             cap_fps: prefs.cap_fps,
+            window_blur: prefs.window_blur,
             drm_host_ack: prefs.drm_host_ack,
             overlay_enabled: prefs.overlay_enabled,
             fps_counter: prefs.fps_counter,
@@ -499,6 +508,7 @@ impl SteamApp {
             applied_fonts_key: Some(format!("{:?}", ui::theme::WeightPreset::Heavy)),
             bg_tex: None,
             logo_tex: None,
+            window_blur: None,
             last_hot_reload_check: 0.0,
             native_appearance: None,
             applied_native_artwork: None,
@@ -1430,6 +1440,13 @@ impl eframe::App for SteamApp {
         }
         self.last_frame = Some(std::time::Instant::now());
         let ctx = ui.ctx().clone();
+        if self.window_blur.is_none() {
+            self.window_blur = Some(crate::window_effects::Blur::new(frame));
+        }
+        if let Some(blur) = &mut self.window_blur {
+            let square = ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false));
+            blur.set_enabled(self.prefs.window_blur && !square && !self.hidden);
+        }
         self.sync_theme_state(&ctx);
         self.autoscroll.paint(&ctx, self.prefs.theme.accent);
         if self.applied_zoom != self.prefs.zoom {
@@ -1455,6 +1472,7 @@ impl eframe::App for SteamApp {
             self.prefs.scroll_speed = f.scroll_speed;
             self.prefs.smooth_scroll = f.smooth_scroll;
             self.prefs.cap_fps = f.cap_fps;
+            self.prefs.window_blur = f.window_blur;
             self.prefs.drm_host_ack = f.drm_host_ack;
             self.prefs.overlay_enabled = f.overlay_enabled;
             self.prefs.fps_counter = f.fps_counter;

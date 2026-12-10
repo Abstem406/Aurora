@@ -2716,3 +2716,6 @@
 "Keyboard touchpad haptics" = "Vibración táctil de los paneles en el teclado"
 "Subtle vibration when moving across on-screen keyboard keys with touchpads." = "Vibración sutil al desplazarse por las teclas del teclado en pantalla con los paneles táctiles."
 "Imported launch options from Steam" = "Opciones de lanzamiento importadas desde Steam"
+
+"Window background blur" = "Desenfoque del fondo de la ventana"
+"Ask the compositor to blur the wallpaper behind the window. Supported on niri, KWin, Hyprland and KDE on X11. Off saves GPU time." = "Pide al compositor que desenfoque el fondo detrás de la ventana (niri, KWin, Hyprland y KDE en X11). Desactivado ahorra GPU."
