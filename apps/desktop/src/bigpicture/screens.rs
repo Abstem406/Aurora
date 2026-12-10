@@ -137,18 +137,27 @@ fn shelf(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, y: &mut f32, key: &str, n:
 }
 
 /// A game's portrait art tile (with a caption under it) and what A does.
-fn capsule(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, r: Rect, hit: &Hit, order: usize, id: AppId, name: &str, caption: &str, dim: bool) {
+fn capsule(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, r: Rect, hit: &Hit, order: usize, id: AppId, name: &str, caption: &str, dim: bool, custom_capsule: Option<&str>) {
     let (k, dy) = appear(ui, bp, order);
     let r = r.translate(vec2(0.0, dy * f.s));
     let mut c = paint::faded(ui, r.expand(40.0 * f.s), k);
     let sheen = (f.now - bp.focus.changed_at) as f32 / 0.7;
-    let shown = paint::art_tile(&mut c, &f.t, r, &[&art::capsule(id), &art::header(id)], name, hit, f.s, sheen);
+    let normal = art::capsule(id);
+    let header = art::header(id);
+    let urls: [&str; 2] = if let Some(url) = custom_capsule {
+        [url, header.as_str()]
+    } else {
+        [normal.as_str(), header.as_str()]
+    };
+    let shown = paint::art_tile(&mut c, &f.t, r, &urls, name, hit, f.s, sheen);
     if dim {
         c.painter().rect_filled(shown, paint::radius(10.0 * f.s), Color32::from_black_alpha((110.0 * (1.0 - hit.glow)) as u8));
     }
     if hit.focused {
         bp.focus.ring_around(shown, 10.0 * f.s);
-        bp.bg_want = Some(id);
+        if custom_capsule.is_none() {
+            bp.bg_want = Some(id);
+        }
     }
     let text_y = r.bottom() + 12.0 * f.s + 6.0 * f.s * hit.glow;
     let color = w::mix(f.t.text_dim, f.t.text, hit.glow);
@@ -361,11 +370,17 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let (b, main) = button(bp, &c, f, main_id, pos2(inner.left(), inner.bottom() - 72.0 * s), 250.0 * s, Some(icon), &label, kind, progress);
             let (_, details) = button(bp, &c, f, Id::unique(("bp-home-details", id)), pos2(b.right() + 18.0 * s, b.top()), 0.0, Some(icons::INFO), t!("Game details"), Kind::Secondary, None);
             bp.preferred = Some(main_id);
-            if main.activated {
+            if main.activated && bp.launch_suspended.is_none() {
                 if action == MainAction::StorePage {
                     bp.open(Page::StoreApp(id), f.now);
                 } else {
                     with_library(f.app, f.actions, |lib, cx| lib.run_main_action(cx, id));
+                    if matches!(action, MainAction::Play) {
+                        let pending = with_library(f.app, f.actions, |lib, _| lib.launch_dialog_pending()).unwrap_or(false);
+                        if !pending {
+                            bp.suspend_for_launch(ui.ctx(), false, f.now);
+                        }
+                    }
                 }
             }
             if details.activated {
@@ -393,7 +408,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         for (i, r, hit) in tiles {
             let (id, name, when) = &shelf_games[i];
             let dim = !f.app.local.games.iter().any(|g| g.app_id == *id);
-            capsule(bp, ui, f, r, &hit, i + 1, *id, name, &ui::ago(*when), dim);
+            capsule(bp, ui, f, r, &hit, i + 1, *id, name, &ui::ago(*when), dim, None);
             if hit.activated {
                 open_game(bp, f, *id);
             }
@@ -571,7 +586,8 @@ fn library_fingerprint(bp: &BigPicture, f: &mut Frame) -> u64 {
         play_sum.hash(&mut h);
         last_sum.hash(&mut h);
     }
-    let (fav_hash, hid_hash, col_hash) = with_library(f.app, f.actions, |lib, _| {
+    let account = (f.app.state.steam_id & 0xFFFF_FFFF) as u32;
+    let (fav_hash, hid_hash, col_hash, custom_hash) = with_library(f.app, f.actions, |lib, _| {
         let mut fh = std::collections::hash_map::DefaultHasher::new();
         for id in lib.favorites_set() {
             id.hash(&mut fh);
@@ -588,12 +604,21 @@ fn library_fingerprint(bp: &BigPicture, f: &mut Frame) -> u64 {
                 id.hash(&mut ch);
             }
         }
-        (fh.finish(), hh.finish(), ch.finish())
+        let mut uh = std::collections::hash_map::DefaultHasher::new();
+        for (i, key, name, fav, capsule) in lib.custom_summary(account) {
+            i.hash(&mut uh);
+            key.hash(&mut uh);
+            name.hash(&mut uh);
+            fav.hash(&mut uh);
+            capsule.hash(&mut uh);
+        }
+        (fh.finish(), hh.finish(), ch.finish(), uh.finish())
     })
     .unwrap_or_default();
     fav_hash.hash(&mut h);
     hid_hash.hash(&mut h);
     col_hash.hash(&mut h);
+    custom_hash.hash(&mut h);
     h.finish()
 }
 
@@ -602,8 +627,9 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame) {
     if bp.library_cache.as_ref().is_some_and(|c| c.fingerprint == fingerprint) {
         return;
     }
-    let (favorites, hidden, collections) = with_library(f.app, f.actions, |lib, _| {
-        (lib.favorites_set(), lib.hidden_set(), lib.collections_summary())
+    let account = (f.app.state.steam_id & 0xFFFF_FFFF) as u32;
+    let (favorites, hidden, collections, custom) = with_library(f.app, f.actions, |lib, _| {
+        (lib.favorites_set(), lib.hidden_set(), lib.collections_summary(), lib.custom_summary(account))
     })
     .unwrap_or_default();
     let entries = crate::builtin::entries(&f.app.state, &f.app.local);
@@ -628,9 +654,29 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame) {
                 last_played: inst_last.max(acct_last),
                 playtime_minutes: inst_min.max(acct_min),
                 size_on_disk: e.installed.map_or(0, |g| g.size_on_disk),
+                custom: None,
+                capsule: None,
             }
         })
         .collect();
+    // Non-Steam shortcuts live beside Steam games, like Steam's library.
+    for (index, key, name, favorite, capsule) in custom {
+        if hidden.contains(&key) {
+            continue;
+        }
+        all_games.push(super::LibraryEntry {
+            id: key,
+            name,
+            installed: true,
+            runs: true,
+            favorite,
+            last_played: 0,
+            playtime_minutes: 0,
+            size_on_disk: 0,
+            custom: Some(index),
+            capsule: Some(capsule),
+        });
+    }
     match bp.library_sort {
         super::LibrarySort::Title => all_games.sort_by(|a, b| model::cmp_ignore_case(&a.name, &b.name)),
         super::LibrarySort::Recent => all_games.sort_by(|a, b| {
@@ -652,6 +698,7 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame) {
     let n_installed = all_games.iter().filter(|g| g.installed).count();
     let n_favorites = all_games.iter().filter(|g| g.favorite).count();
     let n_runs = all_games.iter().filter(|g| g.runs).count();
+    let n_custom = all_games.iter().filter(|g| g.custom.is_some()).count();
     bp.library_cache = Some(super::LibraryCache {
         fingerprint,
         all_games,
@@ -659,6 +706,7 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame) {
         n_installed,
         n_favorites,
         n_runs,
+        n_custom,
     });
 }
 
@@ -714,6 +762,9 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
         chips.push((LibraryFilter::RunsHere, Some(os_icon), t!("Runs here ({n})", n = n_runs)));
     }
     chips.push((LibraryFilter::All, None, t!("All ({n})", n = total_games)));
+    if cache.n_custom > 0 {
+        chips.push((LibraryFilter::NonSteam, Some(icons::CONTROLLER), t!("Non-Steam — {n}", n = cache.n_custom)));
+    }
     for (cname, count) in &collection_chips {
         chips.push((LibraryFilter::Collection(cname.clone()), Some(icons::TAG), format!("{cname} ({count})")));
     }
@@ -759,6 +810,7 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
             LibraryFilter::Favorites => Id::unique("bp-lib-filter-favorites"),
             LibraryFilter::RunsHere => Id::unique("bp-lib-filter-runs"),
             LibraryFilter::All => Id::unique("bp-lib-filter-all"),
+            LibraryFilter::NonSteam => Id::unique("bp-lib-filter-nonsteam"),
             LibraryFilter::Collection(name) => Id::unique(("bp-lib-filter-col", name)),
         };
         if place_chip(bp, ui, f, chip_id, *icon, label, if on { Kind::Primary } else { Kind::Secondary }, &mut x, &mut y) {
@@ -840,7 +892,7 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
 
     let q_lower = bp.library_query.trim().to_lowercase();
     let active_filter = bp.library_filter.clone().unwrap_or(LibraryFilter::Installed);
-    let filtered: Vec<(AppId, String, bool, bool, bool, u64, u64)> = {
+    let filtered: Vec<(AppId, String, bool, bool, bool, u64, u64, Option<usize>, Option<String>)> = {
         let cache = bp.library_cache.as_ref().unwrap();
         let col_set = match &active_filter {
             LibraryFilter::Collection(name) => cache.collections.iter().find(|(n, _)| n == name).map(|(_, s)| s),
@@ -854,10 +906,11 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
                 LibraryFilter::Favorites => g.favorite,
                 LibraryFilter::RunsHere => g.runs,
                 LibraryFilter::All => true,
+                LibraryFilter::NonSteam => g.custom.is_some(),
                 LibraryFilter::Collection(_) => col_set.is_some_and(|s| s.contains(&g.id)),
             })
             .filter(|g| q_lower.is_empty() || g.name.to_lowercase().contains(&q_lower))
-            .map(|g| (g.id, g.name.clone(), g.installed, g.runs, g.favorite, g.playtime_minutes, g.size_on_disk))
+            .map(|g| (g.id, g.name.clone(), g.installed, g.runs, g.favorite, g.playtime_minutes, g.size_on_disk, g.custom, g.capsule.clone()))
             .collect()
     };
 
@@ -880,27 +933,38 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
     let width = right - left;
     let cols = (((width + gap) / (tile.x + gap)).floor() as usize).max(1);
     let clip = ui.clip_rect();
-    for (k, (id, name, installed, runs, fav, mins, size)) in filtered.iter().enumerate() {
+    for (k, (id, name, installed, runs, fav, mins, size, custom, capsule_url)) in filtered.iter().enumerate() {
         let (row, col) = (k / cols, k % cols);
         let r = Rect::from_min_size(pos2(left + col as f32 * (tile.x + gap), y + row as f32 * row_h), tile);
         let hit = bp.focus.item(ui, Id::unique(("bp-lib", *id)), r, clip, Place::Page);
         if r.bottom() + row_h > clip.top() && r.top() - row_h < clip.bottom() {
-            let caption = match bp.library_sort {
-                super::LibrarySort::Playtime if *mins > 0 => ui::playtime(*mins),
-                super::LibrarySort::Size if *size > 0 => ui::bytes(*size),
-                _ if *installed => String::new(),
-                _ if !runs => t!("Doesn't run on this computer").to_string(),
-                _ => t!("Not installed").to_string(),
+            let caption = if custom.is_some() {
+                t!("Non-Steam").to_string()
+            } else {
+                match bp.library_sort {
+                    super::LibrarySort::Playtime if *mins > 0 => ui::playtime(*mins),
+                    super::LibrarySort::Size if *size > 0 => ui::bytes(*size),
+                    _ if *installed => String::new(),
+                    _ if !runs => t!("Doesn't run on this computer").to_string(),
+                    _ => t!("Not installed").to_string(),
+                }
             };
-            capsule(bp, ui, f, r, &hit, k.min(10), *id, name, &caption, !installed);
+            capsule(bp, ui, f, r, &hit, k.min(10), *id, name, &caption, !installed, capsule_url.as_deref());
             if *fav {
                 let star_c = pos2(r.right() - 18.0 * s, r.top() + 18.0 * s);
                 ui.painter().circle_filled(star_c, 14.0 * s, Color32::from_black_alpha(165));
                 ui.painter().text(star_c, Align2::CENTER_CENTER, icons::STAR, w::font(16.0 * s), f.t.away);
             }
         }
-        if hit.activated {
-            bp.open(Page::Game(*id), f.now);
+        if hit.activated && bp.launch_suspended.is_none() {
+            if let Some(index) = custom {
+                let started = with_library(f.app, f.actions, |lib, cx| lib.play_custom(cx, *index)).unwrap_or(false);
+                if started {
+                    bp.suspend_for_launch(ui.ctx(), true, f.now);
+                }
+            } else {
+                bp.open(Page::Game(*id), f.now);
+            }
         }
     }
     let rows = filtered.len().div_ceil(cols);
@@ -940,7 +1004,7 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
     let main_id = Id::unique(("bp-game-main", id));
     bp.preferred = Some(main_id);
     let (b, main) = button(bp, ui, f, main_id, pos2(left, y), 260.0 * s, Some(icon), &label, kind, progress);
-    if main.activated {
+    if main.activated && bp.launch_suspended.is_none() {
         if action == MainAction::StorePage {
             bp.open(Page::StoreApp(id), f.now);
         } else if action == MainAction::Install {
@@ -949,6 +1013,12 @@ fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) ->
             bp.open(Page::Install(id), f.now);
         } else {
             with_library(f.app, f.actions, |lib, cx| lib.run_main_action(cx, id));
+            if matches!(action, MainAction::Play) {
+                let pending = with_library(f.app, f.actions, |lib, _| lib.launch_dialog_pending()).unwrap_or(false);
+                if !pending {
+                    bp.suspend_for_launch(ui.ctx(), false, f.now);
+                }
+            }
         }
     }
     let mut x = b.right() + 18.0 * s;

@@ -784,6 +784,7 @@ impl State {
             Event::Download(d) => {
                 self.downloads.insert(d.app_id, d.clone());
             }
+            Event::CompatToolInstalled { .. } => {}
             Event::DownloadQueue(q) => self.download_queue = q.clone(),
             Event::VerifyFinished { app_id, .. } => {
                 if self.downloads.get(app_id).is_some_and(|d| d.verifying()) {

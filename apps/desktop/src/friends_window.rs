@@ -42,9 +42,13 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
     // Our own title bar, like the main window (no Windows frame).
     let builder = egui::ViewportBuilder::default()
         .with_title(t!("Friends & Chat"))
+        .with_app_id("SteamInRust") // niri blur rules match the main window's app id
         .with_inner_size([width, 720.0])
         .with_min_inner_size([300.0, 420.0])
         .with_decorations(false)
+        // No native blur on Windows, so keep the separate Friends window
+        // opaque there instead of showing an unblurred desktop behind it.
+        .with_transparent(!cfg!(windows))
         .with_icon(std::sync::Arc::new(ui::brand::window_icon(64)));
     let viewport = egui::ViewportId::from_hash_of("friends-window");
     if !ctx.embed_viewports() {
@@ -93,10 +97,10 @@ fn viewport_ui(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         egui::Panel::left("fw-list")
             .exact_size(340.0)
             .resizable(false)
-            .frame(egui::Frame::new().fill(t.chrome).inner_margin(Margin { left: 14, right: 10, top: 12, bottom: 8 }))
+            .frame(egui::Frame::new().fill(t.glass(t.chrome, t.glass_right)).inner_margin(Margin { left: 14, right: 10, top: 12, bottom: 8 }))
             .show(ui, |ui| list(app, ui, actions));
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(t.bg).inner_margin(Margin { left: 16, right: 0, top: 0, bottom: 16 }))
+            .frame(egui::Frame::new().fill(t.glass(t.bg, t.glass_center)).inner_margin(Margin { left: 16, right: 0, top: 0, bottom: 16 }))
             .show(ui, |ui| {
                 // Window buttons on the top edge of the chat side.
                 let top = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(ui.max_rect().width(), 30.0));
@@ -110,7 +114,7 @@ fn viewport_ui(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
             });
     } else {
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(t.chrome).inner_margin(Margin { left: 14, right: 10, top: 12, bottom: 8 }))
+            .frame(egui::Frame::new().fill(t.glass(t.chrome, t.glass_right)).inner_margin(Margin { left: 14, right: 10, top: 12, bottom: 8 }))
             .show(ui, |ui| list(app, ui, actions));
     }
     crate::chrome::resize_edges(ui);

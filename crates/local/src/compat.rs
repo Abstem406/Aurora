@@ -18,7 +18,22 @@ pub struct CompatTool {
     /// Steam Linux Runtime app the tool asks to run inside (toolmanifest.vdf
     /// `require_tool_appid`), if any.
     pub runtime_app: Option<AppId>,
+    /// Steam app id for Valve's own Proton tools (from their appmanifest);
+    /// `None` for custom tools in `compatibilitytools.d`.
+    pub app_id: Option<AppId>,
 }
+
+/// Valve's Proton tools, newest first: (Steam app id, appinfo name). Used to
+/// list the versions the player can download, not just the installed ones.
+pub const VALVE_PROTON: &[(AppId, &str)] = &[
+    (4628710, "Proton 11.0"),
+    (3658110, "Proton 10.0"),
+    (2805730, "Proton 9.0"),
+    (2348590, "Proton 8.0"),
+    (1887720, "Proton 7.0"),
+    (1493710, "Proton - Experimental"),
+    (2180100, "Proton Hotfix"),
+];
 
 impl CompatTool {
     pub fn script(&self) -> PathBuf {
@@ -54,7 +69,8 @@ pub fn compat_tools(root: &Path) -> Vec<CompatTool> {
             let Some(installdir) = state.str("installdir").filter(|s| crate::is_valid_folder_name(s)) else { continue };
             let dir = apps.join("common").join(installdir);
             if dir.join("proton").is_file() {
-                out.push(CompatTool { name: internal, display: name.to_string(), runtime_app: runtime_of(&dir), dir });
+                let app_id = state.u64("appid").map(|v| v as AppId);
+                out.push(CompatTool { name: internal, display: name.to_string(), runtime_app: runtime_of(&dir), app_id, dir });
             }
         }
     }
@@ -80,7 +96,7 @@ pub fn compat_tools(root: &Path) -> Vec<CompatTool> {
                 if !dir.join("proton").is_file() || out.iter().any(|x: &CompatTool| x.name == name) {
                     continue;
                 }
-                out.push(CompatTool { name: name.to_string(), display: t.str("display_name").unwrap_or(name).to_string(), runtime_app: runtime_of(&dir), dir });
+                out.push(CompatTool { name: name.to_string(), display: t.str("display_name").unwrap_or(name).to_string(), runtime_app: runtime_of(&dir), app_id: None, dir });
             }
         }
     }
@@ -90,7 +106,7 @@ pub fn compat_tools(root: &Path) -> Vec<CompatTool> {
 /// Steam's internal name for one of its own Proton apps, from the app name:
 /// "Proton 11.0" -> proton_11, "Proton - Experimental" -> proton_experimental,
 /// "Proton 9.0 (Beta)" -> proton_9, "Proton Hotfix" -> proton_hotfix.
-fn valve_internal_name(app_name: &str) -> Option<String> {
+pub fn valve_internal_name(app_name: &str) -> Option<String> {
     let rest = app_name.strip_prefix("Proton")?.trim();
     let lower = rest.trim_start_matches('-').trim().to_lowercase();
     if lower.starts_with("experimental") {
@@ -200,8 +216,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn valve_names() {
-        assert_eq!(valve_internal_name("Proton 11.0").as_deref(), Some("proton_11"));
+    fn valve_proton_catalog_has_unique_internal_names() {
+        let mut names = std::collections::HashSet::new();
+        for &(app, display) in VALVE_PROTON {
+            assert!(app > 0);
+            let internal = valve_internal_name(display).unwrap_or_else(|| panic!("no internal name for {display}"));
+            assert!(names.insert(internal), "duplicate internal name for {display}");
+        }
+    }
+
+    #[test]
+    fn valve_names() {        assert_eq!(valve_internal_name("Proton 11.0").as_deref(), Some("proton_11"));
         assert_eq!(valve_internal_name("Proton 9.0 (Beta)").as_deref(), Some("proton_9"));
         assert_eq!(valve_internal_name("Proton - Experimental").as_deref(), Some("proton_experimental"));
         assert_eq!(valve_internal_name("Proton Hotfix").as_deref(), Some("proton_hotfix"));

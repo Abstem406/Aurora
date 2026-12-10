@@ -108,7 +108,7 @@ impl Extension for Community {
         egui::Panel::left("community-friends")
             .exact_size(300.0)
             .resizable(false)
-            .frame(egui::Frame::new().fill(t.chrome).inner_margin(Margin { left: 16, right: 10, top: 18, bottom: 10 }))
+            .frame(egui::Frame::new().fill(t.glass(t.chrome, t.glass_left)).inner_margin(Margin { left: 16, right: 10, top: 18, bottom: 10 }))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -139,7 +139,7 @@ impl Extension for Community {
                 }
             });
 
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg)).show(ui, |ui| match self.selected {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(egui::Color32::TRANSPARENT)).show(ui, |ui| match self.selected {
             Some(ChatTarget::Friend(id)) => self.conversation(ui, &t, ctx, id),
             Some(ChatTarget::Group(gid)) => self.group_conversation(ui, &t, ctx, gid, &mut actions),
             None => self.overview(ui, &t, ctx),
@@ -504,7 +504,7 @@ fn friend_list(ui: &mut Ui, t: &Theme, state: &State, filter: &str, selected: Op
         (unread == 0, !p.in_game(), p.state == PersonaState::Offline, p.name.to_lowercase())
     });
     let mut clicked = None;
-    egui::ScrollArea::vertical().id_salt("community-list").auto_shrink([false, false]).show(ui, |ui| {
+    egui::ScrollArea::both().id_salt("community-list").auto_shrink([false, false]).show(ui, |ui| {
         if list.is_empty() {
             ui.label(w::text(t!("No friends to show"), 13.0, t.text_faint));
         }
@@ -613,7 +613,7 @@ impl Community {
                 ui.add_space(24.0);
                 // Main area.
                 ui.vertical(|ui| {
-                    egui::ScrollArea::vertical().id_salt("friends-page").auto_shrink([false, false]).show(ui, |ui| match self.tab {
+                    egui::ScrollArea::both().id_salt("friends-page").auto_shrink([false, false]).show(ui, |ui| match self.tab {
                         FriendsTab::Friends => self.friends_grid(ui, t, ctx, friends_n),
                         FriendsTab::Groups => self.groups_grid(ui, t, ctx),
                         FriendsTab::Players => self.recent_players_view(ui, t, ctx),

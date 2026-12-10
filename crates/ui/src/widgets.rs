@@ -6,7 +6,7 @@ use crate::theme::{bold, medium, semibold};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use egui::{
     Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Rect, Response, RichText, Sense,
-    Stroke, StrokeKind, Ui, Vec2, load::{Bytes, BytesPoll, LoadError, TextureLoadResult, TexturePoll}, pos2, vec2,
+    Stroke, StrokeKind, Ui, Vec2, WidgetText, load::{Bytes, BytesPoll, LoadError, TextureLoadResult, TexturePoll}, pos2, vec2,
 };
 
 // ---------- focus ----------
@@ -48,6 +48,49 @@ pub fn text_semibold(s: impl Into<String>, size: f32, color: Color32) -> RichTex
 }
 pub fn text_bold(s: impl Into<String>, size: f32, color: Color32) -> RichText {
     RichText::new(s).size(size).color(color).family(bold())
+}
+
+/// A [`egui::Label`] that draws a narrow outline behind the text, so the text
+/// stays legible over bright or busy backdrops without tinting the whole panel.
+///
+/// The outline is four 1 px copies of the same galley (up/down/left/right)
+/// painted under the normal text. `sense` keeps the label clickable when needed
+/// (for example the game-status link in the friends list).
+pub fn shadow_label(
+    ui: &mut Ui,
+    text: impl Into<WidgetText>,
+    sense: Sense,
+    shadow: Color32,
+    offset: f32,
+) -> Response {
+    let label = egui::Label::new(text).truncate().sense(sense);
+    let (pos, galley, mut response) = label.layout_in_ui(ui);
+    if galley.elided {
+        response = response.on_hover_text(galley.job.text.clone());
+    }
+    if ui.is_rect_visible(response.rect) {
+        if shadow.a() > 0 && offset > 0.0 {
+            let mut job = (*galley.job).clone();
+            for section in &mut job.sections {
+                section.format.color = shadow;
+            }
+            let outline = ui.fonts_mut(|fonts| fonts.layout_job(job));
+            let painter = ui.painter();
+            for (dx, dy) in [(-offset, 0.0), (offset, 0.0), (0.0, -offset), (0.0, offset)] {
+                painter.add(egui::epaint::TextShape::new(
+                    pos + Vec2::new(dx, dy),
+                    outline.clone(),
+                    shadow,
+                ));
+            }
+        }
+        ui.painter().add(egui::epaint::TextShape::new(
+            pos,
+            galley,
+            ui.style().visuals.text_color(),
+        ));
+    }
+    response
 }
 
 pub fn font(size: f32) -> FontId {
@@ -270,6 +313,83 @@ pub fn image_state(ui: &Ui, url: &str) -> ImageState {
     load(ui, url, Vec2::splat(64.0), false).0
 }
 
+/// Where a custom cover is cropped, in normalized source coordinates.
+///
+/// `zoom` 1.0 fills the target (the default "cover" fit); higher values zoom
+/// in. `cx`/`cy` are the center of the visible region on the source image, so
+/// moving them pans the picture. Stored per URL by [`set_cover_crop`], which
+/// is why every place that draws the artwork (grid, game page, big picture)
+/// follows the same crop.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CoverCrop {
+    pub zoom: f32,
+    pub cx: f32,
+    pub cy: f32,
+}
+
+impl Default for CoverCrop {
+    fn default() -> Self {
+        Self { zoom: 1.0, cx: 0.5, cy: 0.5 }
+    }
+}
+
+impl CoverCrop {
+    /// Clamp to sane ranges (and recover from NaNs written by an older build).
+    pub fn sanitized(self) -> Self {
+        Self {
+            zoom: if self.zoom.is_finite() { self.zoom.clamp(0.25, 4.0) } else { 1.0 },
+            cx: if self.cx.is_finite() { self.cx.clamp(0.0, 1.0) } else { 0.5 },
+            cy: if self.cy.is_finite() { self.cy.clamp(0.0, 1.0) } else { 0.5 },
+        }
+    }
+
+    pub fn is_default(self) -> bool {
+        let c = self.sanitized();
+        (c.zoom - 1.0).abs() < 0.001 && (c.cx - 0.5).abs() < 0.001 && (c.cy - 0.5).abs() < 0.001
+    }
+}
+
+static COVER_CROPS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, CoverCrop>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Remember (or clear, with `None`) the crop for a picture URL.
+pub fn set_cover_crop(url: &str, crop: Option<CoverCrop>) {
+    if url.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = COVER_CROPS.lock() {
+        match crop.map(CoverCrop::sanitized) {
+            Some(c) if !c.is_default() => {
+                map.insert(url.to_string(), c);
+            }
+            _ => {
+                map.remove(url);
+            }
+        }
+    }
+}
+
+/// The crop registered for `url`, if any.
+pub fn cover_crop(url: &str) -> Option<CoverCrop> {
+    COVER_CROPS.lock().ok().and_then(|m| m.get(url).copied())
+}
+
+/// The source-image UV rectangle drawn into a rect with `target_aspect`.
+pub fn cover_uv(texture: Vec2, target_aspect: f32, crop: Option<CoverCrop>) -> Rect {
+    let (ta, ra) = (texture.x / texture.y, target_aspect);
+    let (w0, h0) = if ta > ra { (ra / ta, 1.0) } else { (1.0, ta / ra) };
+    let (w, h, cx, cy) = match crop {
+        Some(c) => {
+            let c = c.sanitized();
+            ((w0 / c.zoom).min(1.0), (h0 / c.zoom).min(1.0), c.cx, c.cy)
+        }
+        None => (w0, h0, 0.5, 0.5),
+    };
+    let u0 = (cx - w / 2.0).clamp(0.0, (1.0 - w).max(0.0));
+    let v0 = (cy - h / 2.0).clamp(0.0, (1.0 - h).max(0.0));
+    Rect::from_min_max(pos2(u0, v0), pos2(u0 + w, v0 + h))
+}
+
 /// Draw a remote image covering `rect` (center-cropped). False while loading.
 pub fn paint_cover(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius) -> bool {
     paint_cover_state(ui, rect, url, radius) == ImageState::Ready
@@ -278,32 +398,97 @@ pub fn paint_cover(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius) -> bool
 fn paint_cover_state(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius) -> ImageState {
     let (state, texture) = load(ui, url, rect.size(), true);
     if let Some(texture) = texture {
-        paint_cover_texture(ui, rect, texture, radius);
+        paint_cover_texture(ui, rect, texture, radius, cover_crop(url));
     }
     state
 }
 
-fn paint_cover_texture(ui: &Ui, rect: Rect, texture: egui::load::SizedTexture, radius: CornerRadius) {
-    let tex = texture.size;
-    let (ta, ra) = (tex.x / tex.y, rect.width() / rect.height());
-    let uv = if ta > ra {
-        let w = ra / ta;
-        Rect::from_min_max(pos2((1.0 - w) / 2.0, 0.0), pos2((1.0 + w) / 2.0, 1.0))
-    } else {
-        let h = ta / ra;
-        Rect::from_min_max(pos2(0.0, (1.0 - h) / 2.0), pos2(1.0, (1.0 + h) / 2.0))
-    };
+fn paint_cover_texture(ui: &Ui, rect: Rect, texture: egui::load::SizedTexture, radius: CornerRadius, crop: Option<CoverCrop>) {
+    let uv = cover_uv(texture.size, rect.width() / rect.height(), crop);
     egui::Image::from_texture(texture).uv(uv).corner_radius(radius).paint_at(ui, rect);
 }
 
-/// Draw the first of `urls` that exists, covering `rect`. A later URL is only
-/// fetched once the earlier ones failed for good, not while they're still
-/// loading, so a fallback never competes with the image it stands in for.
+/// The crop used to place a logo: bottom-left by default, like Steam.
+pub fn logo_crop(crop: Option<CoverCrop>) -> CoverCrop {
+    crop.map(CoverCrop::sanitized).unwrap_or(CoverCrop { zoom: 1.0, cx: 0.0, cy: 1.0 })
+}
+
+/// Where a logo lands inside `bounds`, sized from `base` at zoom 1.
+/// `crop.cx`/`crop.cy` are 0..1 across the free space: 0 is left/top,
+/// 1 is right/bottom. A logo bigger than the bounds can be panned.
+pub fn logo_target_in(ui: &Ui, bounds: Rect, base: Vec2, url: &str, crop: Option<CoverCrop>) -> Option<Rect> {
+    let crop = logo_crop(crop);
+    let (_, texture) = load(ui, url, base * crop.zoom, false);
+    let texture = texture?;
+    let fit = (base.x / texture.size.x).min(base.y / texture.size.y);
+    let size = texture.size * fit * crop.zoom;
+    let free = bounds.size() - size;
+    let min = bounds.min + vec2(crop.cx * free.x, crop.cy * free.y);
+    Some(Rect::from_min_size(min, size))
+}
+
+/// Draw a logo inside `bounds`, sized from `base`, zoomed/panned by `crop`
+/// and clipped to `bounds`. Unlike a cover, a logo keeps its aspect ratio.
+pub fn paint_logo_in(ui: &Ui, bounds: Rect, base: Vec2, url: &str, crop: Option<CoverCrop>) -> bool {
+    let crop = logo_crop(crop);
+    let Some(target) = logo_target_in(ui, bounds, base, url, Some(crop)) else {
+        return false;
+    };
+    let (_, Some(texture)) = load(ui, url, base * crop.zoom, false) else {
+        return false;
+    };
+    let painter = ui.painter_at(bounds);
+    painter.image(
+        texture.id,
+        target,
+        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    true
+}
+
+/// The on-screen logo rect when the logo is sized from `rect` itself.
+pub fn logo_target(ui: &Ui, rect: Rect, url: &str, _align: Align2, crop: Option<CoverCrop>) -> Option<Rect> {
+    logo_target_in(ui, rect, rect.size(), url, crop)
+}
+
+/// Draw a logo contained in `rect`, using `rect` as its natural size.
+pub fn paint_logo(ui: &Ui, rect: Rect, url: &str, _align: Align2, crop: Option<CoverCrop>) -> bool {
+    paint_logo_in(ui, rect, rect.size(), url, crop)
+}
+
+/// Draw a cover with an explicit crop, without changing the global crop map
+/// (used by read-only viewers).
+pub fn paint_cover_crop(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius, crop: Option<CoverCrop>) -> bool {
+    match load(ui, url, rect.size(), true) {
+        (_, Some(texture)) => {
+            paint_cover_texture(ui, rect, texture, radius, crop);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Draw the first URL that loads, so a missing capsule falls back to another.
 pub fn paint_cover_first(ui: &Ui, rect: Rect, urls: &[&str], radius: CornerRadius) -> bool {
+    paint_cover_first_sized(ui, rect, rect.size(), urls, radius)
+}
+
+/// Like [`paint_cover_first`], but loads the texture at a stable `load_size`
+/// and draws it in `rect`. Use this when the draw rect animates (e.g. a hover
+/// lift): asking the image loader for a different size every frame made covers
+/// flash/reload on hover.
+pub fn paint_cover_first_sized(
+    ui: &Ui,
+    rect: Rect,
+    load_size: Vec2,
+    urls: &[&str],
+    radius: CornerRadius,
+) -> bool {
     for url in urls {
-        match load(ui, url, rect.size(), true) {
+        match load(ui, url, load_size, true) {
             (_, Some(texture)) => {
-                paint_cover_texture(ui, rect, texture, radius);
+                paint_cover_texture(ui, rect, texture, radius, cover_crop(url));
                 return true;
             }
             (ImageState::Missing, _) => continue,
@@ -326,7 +511,7 @@ pub fn paint_blurred_cover_first(ui: &Ui, screen: Rect, rect: Rect, urls: &[&str
         }
         match load_uri(ui, url, &uri, screen.size()) {
             (_, Some(texture)) => {
-                paint_cover_texture(ui, rect, texture, CornerRadius::ZERO);
+                paint_cover_texture(ui, rect, texture, CornerRadius::ZERO, cover_crop(url));
                 return (uri != url).then_some(uri);
             }
             (ImageState::Missing, _) => continue,
@@ -664,7 +849,7 @@ pub fn paint_cover_animated(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius
     match ctx.try_load_bytes(url) {
         Ok(BytesPoll::Ready { bytes, .. }) if is_animation(&bytes) => {
             if let Ok(TexturePoll::Ready { texture }) = animation_texture(ctx, url, bytes, ui.is_rect_visible(rect), max_fps) {
-                paint_cover_texture(ui, rect, texture, radius);
+                paint_cover_texture(ui, rect, texture, radius, cover_crop(url));
                 return true;
             }
             false
@@ -771,7 +956,9 @@ pub fn modal(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
     let r = style.visuals.window_corner_radius.nw;
     // The page color, not the control color, so buttons inside stand out.
     let frame = Frame::popup(&style)
-        .fill(style.visuals.panel_fill)
+        // Dialogs use the Menus glass colour, so they follow the same
+        // transparency slider as context menus and popups.
+        .fill(style.visuals.window_fill)
         .inner_margin(Margin::same(28))
         .corner_radius(if r == 0 { CornerRadius::ZERO } else { CornerRadius::same(r.max(10)) });
     egui::Modal::new(id).frame(frame)
@@ -1227,12 +1414,17 @@ pub fn game_tile(ui: &mut Ui, t: &Theme, url: &str, fallback_url: &str, title: &
     if hover > 0.0 {
         ui.painter().rect_filled(img.translate(vec2(0.0, 8.0 * hover)), r, Color32::from_black_alpha((90.0 * hover) as u8));
     }
-    if !paint_cover_first(ui, img, &[url, fallback_url], r) {
+    if !paint_cover_first_sized(ui, img, size, &[url, fallback_url], r) {
         placeholder(ui, t, img, title, r);
     }
     let p = ui.painter();
     if !installed {
-        p.rect_filled(img, r, Color32::from_black_alpha(90));
+        // Dim uninstalled games, but lift the shade on hover so the cover
+        // lights up like an installed one.
+        let shade = (90.0 * (1.0 - hover)).round() as u8;
+        if shade > 0 {
+            p.rect_filled(img, r, Color32::from_black_alpha(shade));
+        }
     }
     if hover > 0.0 {
         p.rect_stroke(img, r, Stroke::new(1.5, t.accent.gamma_multiply(hover)), StrokeKind::Outside);
@@ -1364,6 +1556,9 @@ pub fn sentence_case(s: &str) -> String {
 
 pub fn stat(ui: &mut Ui, t: &Theme, label: &str, value: &str) {
     ui.vertical(|ui| {
+        // Keep stat blocks from collapsing to a few pixels (which wraps the
+        // label letter by letter) when the game column is narrow.
+        ui.set_min_width(76.0);
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.label(text_medium(label, 12.0, t.text_faint));
         ui.label(text_semibold(value, 15.0, t.text));
@@ -1808,5 +2003,34 @@ pub fn skip_offscreen_row(ui: &mut Ui, height: f32) -> bool {
         true
     } else {
         false
+    }
+}
+
+#[cfg(test)]
+mod cover_crop_tests {
+    use super::*;
+
+    #[test]
+    fn default_crop_matches_the_old_center_crop() {
+        // Same aspect as the target: the whole picture, no crop.
+        let uv = cover_uv(vec2(600.0, 900.0), 2.0 / 3.0, None);
+        assert!((uv.min.x - 0.0).abs() < 1e-4 && (uv.max.x - 1.0).abs() < 1e-4);
+        assert!((uv.min.y - 0.0).abs() < 1e-4 && (uv.max.y - 1.0).abs() < 1e-4);
+        // Wider source: crop the sides, centered.
+        let uv = cover_uv(vec2(1600.0, 900.0), 2.0 / 3.0, None);
+        let w = (2.0 / 3.0) / (1600.0 / 900.0);
+        assert!((uv.width() - w).abs() < 1e-4);
+        assert!((uv.center().x - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn zoom_and_pan_stay_inside_the_source() {
+        let crop = CoverCrop { zoom: 2.0, cx: 0.0, cy: 1.0 };
+        let uv = cover_uv(vec2(1600.0, 900.0), 2.0 / 3.0, Some(crop));
+        assert!(uv.min.x >= -1e-4 && uv.max.x <= 1.0 + 1e-4);
+        assert!(uv.min.y >= -1e-4 && uv.max.y <= 1.0 + 1e-4);
+        // Pushed to the top-left horizontally, to the bottom vertically.
+        assert!(uv.min.x.abs() < 1e-4);
+        assert!((uv.max.y - 1.0).abs() < 1e-4);
     }
 }

@@ -107,7 +107,13 @@ impl ReviewWindow {
     /// Draw the window; returns false once it's closed.
     pub fn show(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) -> bool {
         if !self.loaded {
-            self.load(ctx);
+            // Reopening a game's reviews uses the copy already fetched this
+            // session; Refresh forces a new request.
+            if ctx.state.app_reviews.contains_key(&(self.app, self.filter)) {
+                self.loaded = true;
+            } else {
+                self.load(ctx);
+            }
         }
         let mut open = true;
         // A modal like the app's other dialogs, sized to the window every frame.
@@ -122,6 +128,9 @@ impl ReviewWindow {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if w::icon_button(ui, t, icons::X, t!("Close"), false, 0).clicked() {
                         open = false;
+                    }
+                    if w::icon_button(ui, t, icons::REFRESH, t!("Refresh"), false, 0).clicked() {
+                        self.load(ctx);
                     }
                 });
             });

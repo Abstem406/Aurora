@@ -143,6 +143,7 @@ pub(crate) enum LibraryFilter {
     Favorites,
     RunsHere,
     All,
+    NonSteam,
     Collection(String),
 }
 
@@ -155,6 +156,10 @@ pub(crate) struct LibraryEntry {
     pub last_played: u64,
     pub playtime_minutes: u64,
     pub size_on_disk: u64,
+    /// Index into the library's `custom` list for a non-Steam shortcut.
+    pub custom: Option<usize>,
+    /// Capsule artwork for a non-Steam shortcut.
+    pub capsule: Option<String>,
 }
 
 #[derive(Default)]
@@ -165,6 +170,13 @@ pub(crate) struct LibraryCache {
     pub n_installed: usize,
     pub n_favorites: usize,
     pub n_runs: usize,
+    pub n_custom: usize,
+}
+
+pub(crate) struct LaunchSuspended {
+    pub since: f64,
+    pub custom: bool,
+    pub seen_playing: bool,
 }
 
 pub(crate) struct ChatLayoutCache {
@@ -219,6 +231,11 @@ pub struct BigPicture {
     pub(crate) library_search_open: bool,
     pub(crate) library_cache_rev: u64,
     pub(crate) library_cache: Option<LibraryCache>,
+    /// Minimized while a launched game owns the screen; restored when it exits.
+    pub(crate) launch_suspended: Option<LaunchSuspended>,
+    /// Previous frame's playing state, to notice a launch that skipped Big
+    /// Picture's Play button (DRM/cloud dialogs, shortcuts, plugins).
+    last_playing: Option<bool>,
     /// The install screen's choices: (game, library folder, desktop shortcut).
     install: Option<(AppId, std::path::PathBuf, bool, &'static str)>,
     pub(crate) install_plan_cache: Option<(AppId, &'static str, crate::builtin::library::InstallPlan)>,
@@ -648,9 +665,24 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     });
     // A game launched by Aurora owns Guide while the client is in the background.
     let playing = app.state.playing.is_some();
+    let launching = app.state.launching.is_some();
+    let now = ctx.input(|i| i.time);
     let bp = &mut app.bigpicture;
-    let Some(rx) = bp.pad.take() else { return false };
-    let mut show_window = false;
+    let was_playing = bp.last_playing.unwrap_or(playing);
+    bp.last_playing = Some(playing);
+    if bp.active && playing && !was_playing && bp.launch_suspended.is_none() {
+        bp.suspend_for_launch(ctx, false, now);
+    }
+    let mut show_window = bp.poll_launch_guard(playing, launching, now);
+    // Alt-tabbing back to Aurora unminimizes the window outside `show_window`;
+    // treat that as "return to Big Picture" and fullscreen it again.
+    if bp.launch_suspended.as_ref().is_some_and(|g| now - g.since > 1.0)
+        && ctx.input(|i| i.viewport().minimized != Some(true))
+    {
+        bp.launch_suspended = None;
+        show_window = true;
+    }
+    let Some(rx) = bp.pad.take() else { return show_window };
     for event in rx.try_iter() {
         match event {
             PadEvent::Connected(n) => bp.controllers_connected(n),
@@ -754,6 +786,44 @@ impl BigPicture {
         self.pads = count;
     }
 
+    /// Minimize Aurora so the launched game gets the screen and focus.
+    pub(crate) fn suspend_for_launch(&mut self, ctx: &egui::Context, custom: bool, now: f64) {
+        if self.launch_suspended.is_some() {
+            return;
+        }
+        self.launch_suspended = Some(LaunchSuspended { since: now, custom, seen_playing: false });
+        if !self.windowed {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        ctx.request_repaint();
+    }
+
+    /// Called from `poll`. Returns true when Big Picture should be shown again.
+    fn poll_launch_guard(&mut self, playing: bool, launching: bool, now: f64) -> bool {
+        let Some(g) = &mut self.launch_suspended else { return false };
+        if playing {
+            g.seen_playing = true;
+        }
+        let restore = if g.custom {
+            // Non-Steam games aren't tracked by the Steam client; leave Aurora
+            // minimized so a second launch can't start another copy. The user
+            // gets it back from the tray / global shortcut.
+            false
+        } else if g.seen_playing {
+            !playing && !launching
+        } else {
+            // Launch failed or was very quick: don't stay invisible forever.
+            !playing && !launching && now - g.since > 15.0
+        };
+        if restore {
+            self.launch_suspended = None;
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn compute_scale(&self, ctx: &egui::Context, screen: Rect, user: f32) -> f32 {
         scale(screen, ctx.pixels_per_point(), self.system.display_ppi(), user, self.deck_mode())
     }
@@ -767,6 +837,10 @@ impl BigPicture {
     }
 
     pub(crate) fn ensure_fullscreen(&mut self, ctx: &egui::Context, now: f64) {
+        // A game is starting/running: leave Aurora minimized and let it own focus.
+        if self.launch_suspended.is_some() {
+            return;
+        }
         if !self.fullscreen_sent {
             self.fullscreen_sent = true;
             if self.entered_at == 0.0 {

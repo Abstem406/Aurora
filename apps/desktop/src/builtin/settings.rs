@@ -94,6 +94,10 @@ pub struct AppFlags {
     pub smooth_scroll: bool,
     /// Draw the main window at most 60 times a second.
     pub cap_fps: bool,
+    /// Linux: LCD subpixel text (off = grayscale antialiasing).
+    pub lcd_subpixel: bool,
+    /// Frost the background behind context menus and dialogs.
+    pub window_blur: bool,
     /// The one-time Steam-DRM launch notice has been shown and accepted.
     pub drm_host_ack: bool,
     /// Enable the in-game overlay.
@@ -179,7 +183,7 @@ impl Extension for Settings {
         egui::Panel::left("settings-nav")
             .exact_size(240.0)
             .resizable(false)
-            .frame(egui::Frame::new().fill(t.chrome).inner_margin(Margin { left: 14, right: 10, top: 22, bottom: 10 }))
+            .frame(egui::Frame::new().fill(t.glass(t.chrome, t.glass_left)).inner_margin(Margin { left: 14, right: 10, top: 22, bottom: 10 }))
             .show(ui, |ui| {
                 ui.label(w::text_bold(t!("Settings"), 18.0, t.text));
                 ui.add_space(12.0);
@@ -207,8 +211,8 @@ impl Extension for Settings {
                     }
                 });
             });
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg)).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(egui::Color32::TRANSPARENT)).show(ui, |ui| {
+            egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                 ui.add_space(28.0);
                 w::centered(ui, 820.0, 32.0, |ui| match self.section {
                     Section::Account if self.acct.view != Default::default() => self.acct.show(ui, &t, ctx),
@@ -588,10 +592,27 @@ fn accessibility(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, flags: &SharedFlags) {
     row(ui, t!("Limit to 60 fps"), t!("Draw the window at most 60 times a second, even on faster monitors. Uses less CPU and GPU while scrolling or animating."), &mut |ui| {
         ui.add(toggle(&mut f.cap_fps));
     });
+    ui.add_space(8.0);
+    row(ui, t!("Subpixel text"), t!("Sharper text on LCD monitors. Off uses grayscale antialiasing, which can look cleaner over light or transparent backgrounds."), &mut |ui| {
+        ui.add(toggle(&mut f.lcd_subpixel));
+    });
+    ui.add_space(8.0);
+    if !cfg!(windows) {
+        row(
+            ui,
+            t!("Window background blur"),
+            t!("Ask the compositor to blur the wallpaper behind the window. Supported on niri, KWin, Hyprland and KDE on X11. Off saves GPU time."),
+            &mut |ui| {
+                ui.add(toggle(&mut f.window_blur));
+            },
+        );
+    }
     let mut stored = flags.lock().unwrap();
     stored.scroll_speed = f.scroll_speed;
     stored.smooth_scroll = f.smooth_scroll;
     stored.cap_fps = f.cap_fps;
+    stored.lcd_subpixel = f.lcd_subpixel;
+    stored.window_blur = f.window_blur;
 }
 
 /// The interface size slider. Zooming rescales the slider itself, so a
@@ -885,8 +906,17 @@ fn appearance(
                 let id = m.meta.id.clone();
                 let name = m.meta.name.clone();
                 let values = st.manager.load_option_values(&id);
-                let opts: Vec<(String, themes::ThemeOption)> = m.options.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                Some((id, name, values, opts))
+                let opts: Vec<(String, themes::ThemeOption)> = m
+                    .options
+                    .iter()
+                    .filter(|(_, v)| !cfg!(windows) || !theme_option_hidden_on_windows(v))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                if opts.is_empty() {
+                    None
+                } else {
+                    Some((id, name, values, opts))
+                }
             }
         })
     };
@@ -894,9 +924,9 @@ fn appearance(
     if let Some((theme_id, theme_name, values, options)) = active_options {
         ui.add_space(16.0);
         ui.horizontal(|ui| {
-            ui.label(w::text_semibold(format!("{theme_name} Options"), 15.0, t.text));
+            ui.label(w::text_semibold(t!("{name} Options", name = theme_name), 15.0, t.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if w::button(ui, t, Some(icons::REFRESH), "Reset Options", w::Kind::Ghost, w::Size::Sm).clicked() {
+                if w::button(ui, t, Some(icons::REFRESH), &t!("Reset Options"), w::Kind::Ghost, w::Size::Sm).clicked() {
                     let res = {
                         let mut st = themes_state.lock().unwrap();
                         let r = st.manager.reset_options(&theme_id);
@@ -908,8 +938,8 @@ fn appearance(
                     };
                     option_hex_bufs.clear();
                     match res {
-                        Ok(()) => ctx.toast("Reset theme options to defaults"),
-                        Err(e) => ctx.toast(format!("Reset failed: {e}")),
+                        Ok(()) => ctx.toast(t!("Reset theme options to defaults")),
+                        Err(e) => ctx.toast(t!("Reset failed: {error}", error = e)),
                     }
                 }
             });
@@ -924,9 +954,9 @@ fn appearance(
                 let current = values.get(key).unwrap_or(&opt.default);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(w::text_medium(&opt.label, 14.0, t.text));
+                        ui.label(w::text_medium(i18n::tr_dyn(&opt.label), 14.0, t.text));
                         if !opt.description.is_empty() {
-                            ui.add(egui::Label::new(w::text(&opt.description, 12.0, t.text_dim)).wrap());
+                            ui.add(egui::Label::new(w::text(i18n::tr_dyn(&opt.description), 12.0, t.text_dim)).wrap());
                         }
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| match opt.kind {
@@ -1000,6 +1030,9 @@ fn appearance(
                             if let Some(step) = opt.step.filter(|s| s.is_finite() && *s > 0.0) {
                                 slider = slider.step_by(step as f64);
                             }
+                            if (min - 0.0).abs() < f32::EPSILON && (max - 1.0).abs() < f32::EPSILON {
+                                slider = slider.custom_formatter(|v, _| format!("{:.0}%", v * 100.0));
+                            }
                             if ui.add(slider).changed() {
                                 ctx.act(Action::SetThemeOption {
                                     theme_id: theme_id.clone(),
@@ -1013,6 +1046,17 @@ fn appearance(
             }
         });
     }
+}
+
+/// Theme controls that only make sense with a translucent window + native
+/// blur. Windows ships opaque and unblurred, so these are hidden there and
+/// the theme's saved values just render over the opaque window. The glass
+/// tint stays: it is a colour, not a transparency control.
+fn theme_option_hidden_on_windows(opt: &themes::ThemeOption) -> bool {
+    matches!(
+        opt.target.as_deref(),
+        Some(t) if (t.starts_with("glass") && t != "glass_tint") || t == "background.opacity"
+    )
 }
 
 fn theme_warning_banner(ui: &mut Ui, t: &Theme, title: &str, body: &str) {

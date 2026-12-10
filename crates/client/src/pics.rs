@@ -299,6 +299,12 @@ pub async fn names(conn: &Connection, ids: &[AppId]) -> Result<Vec<(AppId, Strin
     Ok(apps.into_iter().filter(|a| a.name != "Unknown").map(|a| (a.app_id, a.name)).collect())
 }
 
+/// One app's public info (name, depots, install dir), no ownership needed.
+/// Used to install Valve's Proton tools ([`local::compat::VALVE_PROTON`]).
+pub async fn public_app(conn: &Connection, id: AppId) -> Option<OwnedApp> {
+    app_info(conn, &[id], &HashMap::new()).await.ok()?.into_iter().find(|a| a.app_id == id)
+}
+
 /// `(dlc, parent game, name)` for the DLC among `ids`, from their public info.
 pub async fn dlc_parents(conn: &Connection, ids: &[AppId]) -> Result<Vec<(AppId, AppId, String)>> {
     let apps = app_info(conn, ids, &HashMap::new()).await?;

@@ -21,8 +21,8 @@ pub struct ThemeState {
 pub type SharedThemeManager = Arc<Mutex<ThemeState>>;
 pub type SharedLibraryLayout = Arc<Mutex<Vec<themes::Node>>>;
 
-fn lcd_subpixel_enabled() -> bool {
-    cfg!(target_os = "linux") && std::env::var("STEAMRS_LCD").as_deref() != Ok("0")
+fn lcd_subpixel_enabled(pref: bool) -> bool {
+    cfg!(target_os = "linux") && pref && std::env::var("STEAMRS_LCD").as_deref() != Ok("0")
 }
 
 #[derive(Serialize, Deserialize)]
@@ -76,6 +76,13 @@ pub struct Prefs {
     /// monitors (Settings > Accessibility).
     #[serde(default)]
     pub cap_fps: bool,
+    /// Linux: LCD subpixel text. Off uses grayscale antialiasing, which can
+    /// look cleaner over transparent/light backgrounds.
+    #[serde(default = "yes")]
+    pub lcd_subpixel: bool,
+    /// Ask the compositor to blur the window background.
+    #[serde(default = "yes")]
+    pub window_blur: bool,
     /// The player has seen the one-time notice for Steam-DRM games (how they
     /// start through a background Steam instance).
     #[serde(default)]
@@ -172,6 +179,10 @@ impl Default for Prefs {
             scroll_speed: 2.0,
             smooth_scroll: true,
             cap_fps: false,
+            lcd_subpixel: false,
+            // Native blur is implemented for Wayland/X11 only; on Windows the
+            // window stays opaque, so the option is neither shown nor enabled.
+            window_blur: !cfg!(windows),
             drm_host_ack: false,
             proton_override: None,
             proton_per_app: Default::default(),
@@ -289,6 +300,8 @@ pub struct SteamApp {
     applied_fonts_key: Option<String>,
     bg_tex: Option<(PathBuf, egui::TextureWrapMode, egui::TextureHandle)>,
     logo_tex: Option<(PathBuf, egui::TextureWrapMode, egui::TextureHandle)>,
+    /// Native compositor blur for the window's transparent background.
+    window_blur: Option<crate::window_effects::Blur>,
     last_hot_reload_check: f64,
     native_appearance: Option<themes::native::NativeAppearanceWatcher>,
     applied_native_artwork: Option<Arc<ui::native_style::NativeControlArtwork>>,
@@ -297,11 +310,11 @@ pub struct SteamApp {
 impl SteamApp {
     pub fn new(cc: &eframe::CreationContext<'_>, link: Option<String>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        let mut prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, "prefs")).unwrap_or_default();
         // Subpixel text on Linux unless turned off (e.g. for a BGR or rotated
         // screen). Other systems keep grayscale text: only Linux gets the
         // per-channel blending (see vendor/egui_glow).
-        ui::install_fonts_with(&cc.egui_ctx, lcd_subpixel_enabled());
-        let mut prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, "prefs")).unwrap_or_default();
+        ui::install_fonts_with(&cc.egui_ctx, lcd_subpixel_enabled(prefs.lcd_subpixel));
         let cfg_dir = client::store::config_dir();
         let mut theme_manager = themes::ThemeManager::new(cfg_dir.join("themes"), cfg_dir.join("theme-data"));
         match theme_manager.sync_bundled_themes() {
@@ -360,6 +373,7 @@ impl SteamApp {
         // Pictures come from the disk cache when possible (added after the
         // standard loaders, so it's asked first).
         crate::image_cache::ImageCache::install(&cc.egui_ctx, rt.handle().clone());
+        crate::custom_art::install(&cc.egui_ctx);
         // Store pages and game news, saved next to the pictures.
         store::disk::init(crate::image_cache::dir().with_file_name("pages"));
         // `--no-local`: don't read this PC's Steam library (clean demo screenshots).
@@ -400,6 +414,8 @@ impl SteamApp {
             scroll_speed: prefs.scroll_speed,
             smooth_scroll: prefs.smooth_scroll,
             cap_fps: prefs.cap_fps,
+            lcd_subpixel: prefs.lcd_subpixel,
+            window_blur: prefs.window_blur,
             drm_host_ack: prefs.drm_host_ack,
             overlay_enabled: prefs.overlay_enabled,
             fps_counter: prefs.fps_counter,
@@ -499,6 +515,7 @@ impl SteamApp {
             applied_fonts_key: Some(format!("{:?}", ui::theme::WeightPreset::Heavy)),
             bg_tex: None,
             logo_tex: None,
+            window_blur: None,
             last_hot_reload_check: 0.0,
             native_appearance: None,
             applied_native_artwork: None,
@@ -992,7 +1009,7 @@ impl SteamApp {
             self.applied_theme = Some(self.prefs.theme.clone());
         }
         if self.applied_fonts_key != fonts_key {
-            ui::install_fonts_for_theme(ctx, lcd_subpixel_enabled(), self.prefs.theme.weight_preset, custom_fonts.as_ref());
+            ui::install_fonts_for_theme(ctx, lcd_subpixel_enabled(self.prefs.lcd_subpixel), self.prefs.theme.weight_preset, custom_fonts.as_ref());
             if let Some(session) = &self.overlay.ingame {
                 ui::install_fonts_for_theme(&session.ctx, false, self.prefs.theme.weight_preset, custom_fonts.as_ref());
             }
@@ -1430,6 +1447,13 @@ impl eframe::App for SteamApp {
         }
         self.last_frame = Some(std::time::Instant::now());
         let ctx = ui.ctx().clone();
+        if self.window_blur.is_none() {
+            self.window_blur = Some(crate::window_effects::Blur::new(frame));
+        }
+        if let Some(blur) = &mut self.window_blur {
+            let square = ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false));
+            blur.set_enabled(self.prefs.window_blur && !square && !self.hidden);
+        }
         self.sync_theme_state(&ctx);
         self.autoscroll.paint(&ctx, self.prefs.theme.accent);
         if self.applied_zoom != self.prefs.zoom {
@@ -1455,6 +1479,10 @@ impl eframe::App for SteamApp {
             self.prefs.scroll_speed = f.scroll_speed;
             self.prefs.smooth_scroll = f.smooth_scroll;
             self.prefs.cap_fps = f.cap_fps;
+            if self.prefs.lcd_subpixel != f.lcd_subpixel {
+                self.prefs.lcd_subpixel = f.lcd_subpixel;
+                self.applied_fonts_key = None;
+            }
             self.prefs.drm_host_ack = f.drm_host_ack;
             self.prefs.overlay_enabled = f.overlay_enabled;
             self.prefs.fps_counter = f.fps_counter;
@@ -1815,6 +1843,7 @@ impl eframe::App for SteamApp {
             }
             crate::chrome::border(&ctx, &self.prefs.theme);
         }
+
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

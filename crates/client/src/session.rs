@@ -524,6 +524,8 @@ struct Online {
     active: Option<(AppId, std::sync::Arc<depot::Progress>)>,
     /// The running download's request, kept so it can be saved and resumed.
     active_req: Option<crate::download::InstallRequest>,
+    /// Proton tools downloading in the background (Compatibility menu).
+    tool_installs: HashMap<AppId, std::sync::Arc<depot::Progress>>,
     /// Unfinished downloads from the last run were put back in the queue.
     downloads_restored: bool,
     /// The library came from Steam this session (not just the saved copy
@@ -669,6 +671,7 @@ async fn online(
         launched_dirs: HashMap::new(),
         queue: Default::default(),
         active_req: None,
+        tool_installs: HashMap::new(),
         downloads_restored: false,
         apps_fresh: false,
         verifying: HashMap::new(),
@@ -1699,6 +1702,15 @@ async fn online(
                         st.save_downloads();
                     }
                 }
+                Some(Command::InstallCompatTool { app_id, internal, display, for_app }) => {
+                    if st.link != Link::Online {
+                        sink(Event::CompatToolInstalled { app_id, display, for_app, result: Err("Connect to Steam to download this Proton version.".into()) });
+                    } else if st.tool_installs.get(&app_id).is_some_and(|p| !p.ended.load(std::sync::atomic::Ordering::Relaxed)) {
+                        // Already downloading this tool.
+                    } else {
+                        st.start_tool_install(app_id, internal, display, for_app, sink);
+                    }
+                }
                 Some(Command::PauseDownload { app_id }) => {
                     st.auto_paused = false;
                     st.with_progress(app_id, |p| p.paused.store(true, std::sync::atomic::Ordering::Relaxed));
@@ -2396,8 +2408,78 @@ impl Online {
         if let Some((id, p)) = &self.active {
             if *id == app_id {
                 f(p);
+                return;
             }
         }
+        // Proton tools downloading for the Compatibility menu (not games).
+        if let Some(p) = self.tool_installs.get(&app_id).filter(|p| !p.ended.load(std::sync::atomic::Ordering::Relaxed)) {
+            f(p);
+        }
+    }
+
+    /// Install a Valve Proton tool into the Steam library, like Steam does
+    /// when a game's Compatibility menu picks a version that isn't installed.
+    fn start_tool_install(&mut self, app_id: AppId, internal: String, display: String, for_app: Option<AppId>, sink: &Sink) {
+        let Some(root) = local::find_steam_root() else {
+            sink(Event::CompatToolInstalled { app_id, display, for_app, result: Err("Steam isn't installed on this PC.".into()) });
+            return;
+        };
+        // Same library choice as Steam: the one with the most free space.
+        let library = local::library_folders(&root)
+            .ok()
+            .and_then(|libs| libs.into_iter().max_by_key(|p| fs4::available_space(p).unwrap_or(0)))
+            .unwrap_or_else(|| root.clone());
+        let progress = std::sync::Arc::new(depot::Progress::default());
+        progress.limit_kbps.store(self.limit_kbps, std::sync::atomic::Ordering::Relaxed);
+        progress.concurrency.store(self.concurrency, std::sync::atomic::Ordering::Relaxed);
+        self.tool_installs.insert(app_id, progress.clone());
+        // The Downloads page shows it by name (it isn't in the library).
+        sink(Event::AppNames(vec![(app_id, display.clone())]));
+
+        let (conn, cell, me, host, sink2) = (self.conn.clone(), self.download_cell.unwrap_or(self.cell_id), self.me, self.download_host.clone(), sink.clone());
+        // Progress ticker, like a game download.
+        let (p2, sink3) = (progress.clone(), sink.clone());
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if p2.ended.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                sink3(Event::Download(crate::download::status(app_id, &p2, 0)));
+            }
+        });
+        tokio::spawn(async move {
+            let result = match pics::public_app(&conn, app_id).await {
+                Some(app) => {
+                    let req = crate::download::InstallRequest {
+                        app_id,
+                        library,
+                        steam_root: root,
+                        branch: "public".into(),
+                        language: "english".into(),
+                        skip_dlc: Vec::new(),
+                        add_dlc: Vec::new(),
+                        platform: "linux".into(),
+                    };
+                    crate::download::run(conn, app, HashSet::new(), req, cell, host, me, progress.clone()).await.map(|_| ())
+                }
+                None => Err("Steam didn't return info for this Proton version. Try again, or install it from Steam → Library → Tools.".to_string()),
+            };
+            progress.ended.store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut status = crate::download::status(app_id, &progress, 0);
+            if let Err(e) = &result {
+                status.phase = model::DownloadPhase::Failed;
+                status.error = Some(e.clone());
+            }
+            sink2(Event::Download(status));
+            if result.is_ok() {
+                launch::refresh_proton_cache();
+                if let Some(game) = for_app {
+                    launch::set_app_proton(game, Some(internal));
+                }
+            }
+            sink2(Event::CompatToolInstalled { app_id, display, for_app, result });
+        });
     }
 
     /// Start the next queued download if nothing is running.
