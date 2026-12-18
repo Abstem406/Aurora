@@ -3135,11 +3135,30 @@ pub mod art {
         }
     }
 
+    /// First filename that exists in the app's store assets, so games with
+    /// the newer `library_capsule.jpg` art work as well as older
+    /// `library_600x900.jpg` ones.
+    fn url_any(id: AppId, files: &[&str]) -> String {
+        if let Ok(guard) = PATHS.read()
+            && let Some(map) = guard.as_ref()
+        {
+            for file in files {
+                if let Some(path) = map.get(&(id, (*file).to_string())) {
+                    return format!("{ASSETS}/{id}/{path}");
+                }
+            }
+        }
+        // Older games only have the classic portrait capsule; using the
+        // wide header here would crop every tile to a nonsensical close-up.
+        let fallback = files.iter().copied().find(|f| *f == "library_600x900.jpg").unwrap_or(files[0]);
+        format!("{CDN}/{id}/{fallback}")
+    }
+
     pub fn header(id: AppId) -> String {
         url(id, "header.jpg")
     }
     pub fn capsule(id: AppId) -> String {
-        url(id, "library_600x900.jpg")
+        url_any(id, &["library_capsule.jpg", "library_600x900.jpg"])
     }
     pub fn hero(id: AppId) -> String {
         url(id, "library_hero.jpg")

@@ -37,6 +37,22 @@ pub fn show_with_theme(
     }
 
     let t = app.prefs.theme.clone();
+    // A theme background belongs behind the whole window, side panels
+    // included. Painting it only in the centre left the Friends panel (and the
+    // title/status bars) showing the desktop through translucent chrome — a
+    // different, brighter colour that broke the glass effect.
+    if (t.bg.a() < 255 || t.chrome.a() < 255)
+        && let (Some(tex), Some(res)) = (bg_tex, resolved)
+    {
+        crate::theme_renderer::paint_background_texture(
+            ui,
+            ui.max_rect(),
+            tex,
+            res.background_fit,
+            res.background_opacity,
+            res.background_tint,
+        );
+    }
     let wr = crate::chrome::window_rounding(ui.ctx());
     let top_round = egui::CornerRadius { nw: wr.nw, ne: wr.ne, sw: 0, se: 0 };
     let bot_round = egui::CornerRadius { nw: 0, ne: 0, sw: wr.sw, se: wr.se };
@@ -44,7 +60,7 @@ pub fn show_with_theme(
     egui::Panel::top("topbar")
         .exact_size(TOP_BAR)
         .resizable(false)
-        .frame(egui::Frame::new().fill(t.chrome).corner_radius(top_round).inner_margin(Margin { left: 10, right: 0, top: 0, bottom: 0 }))
+        .frame(egui::Frame::new().fill(t.glass(t.chrome, t.glass_top)).corner_radius(top_round).inner_margin(Margin { left: 10, right: 0, top: 0, bottom: 0 }))
         .show(ui, |ui| {
             if let Some(f) = paint_chrome.as_deref_mut() {
                 f(ui.painter(), ui.max_rect());
@@ -55,20 +71,26 @@ pub fn show_with_theme(
     egui::Panel::bottom("statusbar")
         .exact_size(34.0)
         .resizable(false)
-        .frame(egui::Frame::new().fill(t.chrome).corner_radius(bot_round).inner_margin(Margin::symmetric(16, 0)))
+        .frame(egui::Frame::new().fill(t.glass(t.chrome, t.glass_bottom)).corner_radius(bot_round).inner_margin(Margin::symmetric(16, 0)))
         .show(ui, |ui| status_bar(app, ui, &t));
 
     if app.prefs.friends_open && app.prefs.page != "community" {
         egui::Panel::right("friends")
             .exact_size(290.0)
             .resizable(false)
-            .frame(egui::Frame::new().fill(t.chrome).inner_margin(Margin { left: 14, right: 10, top: 16, bottom: 8 }))
+            .frame(egui::Frame::new().fill(t.glass(t.chrome, t.glass_right)).inner_margin(Margin { left: 14, right: 10, top: 16, bottom: 8 }))
             .show(ui, |ui| friends_drawer(app, ui, &t, actions));
     }
 
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg)).show(ui, |ui| {
+    egui::CentralPanel::default().frame(egui::Frame::new().fill(t.glass(t.bg, t.glass_center))).show(ui, |ui| {
         let panel_rect = ui.max_rect();
-        if let (Some(tex), Some(res)) = (bg_tex, resolved) {
+        // With translucent panels the background is already behind the whole
+        // window (painted above); repainting it here would use a different
+        // crop and make the side panels look like another colour. An opaque
+        // theme still gets the image painted over its background, as before.
+        if t.bg.a() == 255
+            && let (Some(tex), Some(res)) = (bg_tex, resolved)
+        {
             crate::theme_renderer::paint_background_texture(ui, panel_rect, tex, res.background_fit, res.background_opacity, res.background_tint);
         }
         if let Some(f) = paint_bg.as_deref_mut() {
@@ -162,9 +184,15 @@ fn top_bar(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
 
         let pages = app.registry.pages();
         let current = app.prefs.page.clone();
+        // A narrow window keeps the tabs as icons: labels would overlap the
+        // account and window controls.
+        let compact = ui.available_width() < 1100.0;
         for p in pages.iter().filter(|p| p.placement == Placement::Main) {
             let icon = (!p.icon.is_empty()).then_some(p.icon.as_str());
-            let tab = w::nav_tab_icon(ui, t, icon, &i18n::tr_dyn(&p.title), current == p.id, TOP_BAR);
+            let title = i18n::tr_dyn(&p.title);
+            let label = if compact { "" } else { title.as_str() };
+            let tab = w::nav_tab_icon(ui, t, icon, label, current == p.id, TOP_BAR);
+            let tab = if compact { tab.on_hover_text(&title) } else { tab };
             if tab.clicked() {
                 actions.push(Action::Navigate { page: p.id.clone(), arg: None });
             }
@@ -176,7 +204,8 @@ fn top_bar(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action>
         let plugin_pages: Vec<_> = pages.iter().filter(|p| p.placement == Placement::Apps).collect();
         if !plugin_pages.is_empty() {
             let active = plugin_pages.iter().any(|p| p.id == current);
-            let resp = w::nav_tab_icon(ui, t, Some(icons::PLUGS), &format!("{} {}", t!("Plugins"), icons::CARET_DOWN), active, TOP_BAR);
+            let label = if compact { String::new() } else { format!("{} {}", t!("Plugins"), icons::CARET_DOWN) };
+            let resp = w::nav_tab_icon(ui, t, Some(icons::PLUGS), &label, active, TOP_BAR).on_hover_text(t!("Plugins"));
             egui::Popup::menu(&resp).width(220.0).show(|ui| {
                 for p in &plugin_pages {
                     let label = format!("{}   {}", p.icon, p.title);
@@ -1305,9 +1334,21 @@ fn friend_row(app: &mut SteamApp, ui: &mut Ui, t: &Theme, p: &Persona, actions: 
         ui.spacing_mut().item_spacing.y = 1.0;
         ui.add_space(1.0);
         let nc = if offline { t.text_faint } else if p.in_game() { t.in_game } else { t.text };
-        ui.add(egui::Label::new(w::text_medium(&name, 14.0, nc)).truncate());
+        // On glass themes a thin dark outline keeps the list readable over a
+        // bright wallpaper, without raising the panel tint (readability).
+        let outline = egui::Color32::from_black_alpha(170);
+        if t.text_shadow {
+            w::shadow_label(ui, w::text_medium(&name, 14.0, nc), Sense::hover(), outline, 1.0);
+        } else {
+            ui.add(egui::Label::new(w::text_medium(&name, 14.0, nc)).truncate());
+        }
         // The game is a link to its page.
-        let r = ui.add(egui::Label::new(w::text(&status, 12.0, if offline { t.text_faint } else if p.in_game() { t.in_game } else { t.text_dim })).truncate().sense(Sense::click()));
+        let status_color = if offline { t.text_faint } else if p.in_game() { t.in_game } else { t.text_dim };
+        let r = if t.text_shadow {
+            w::shadow_label(ui, w::text(&status, 12.0, status_color), Sense::click(), outline, 1.0)
+        } else {
+            ui.add(egui::Label::new(w::text(&status, 12.0, status_color)).truncate().sense(Sense::click()))
+        };
         if let Some(target) = p.game_app_id.filter(|_| p.in_game()) {
             // The game is a link of its own: underlined while the pointer is
             // on it, so it's clear a click opens the game, not the chat.

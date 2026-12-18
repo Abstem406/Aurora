@@ -96,7 +96,11 @@ pub struct Overlay {
     pub open: bool,
     /// Keep the panels open while the standalone window is hidden on Alt+Tab.
     suspended: bool,
+    /// Windows/macOS: `global-hotkey` manager. Linux grabs the key itself
+    /// (see `hotkey_x11`), because X11 lock modifiers break its grab.
+    #[cfg(not(target_os = "linux"))]
     manager: Option<GlobalHotKeyManager>,
+    #[cfg(not(target_os = "linux"))]
     hotkey: HotKey,
     registered: bool,
     /// The overlay is turned on for the running game.
@@ -155,6 +159,16 @@ pub struct Overlay {
     /// open for previews.
     preview: Option<String>,
     /// The running game draws the overlay itself.
+    /// Folder of a running non-Steam shortcut (not in `local.games`), for the
+    /// foreground probe.
+    custom_dir: Option<(AppId, std::path::PathBuf)>,
+    /// Name and capsule art of a running non-Steam shortcut (the overlay has no
+    /// Steam app data for it).
+    custom_game: Option<(AppId, String, String)>,
+    /// Linux: our own Shift+Tab grab (lock modifiers ignored); the
+    /// `global-hotkey` manager can't see Shift+Tab with NumLock on.
+    #[cfg(target_os = "linux")]
+    grabber: Option<crate::hotkey_x11::Grabber>,
     pub ingame: Option<crate::ingame::Session>,
     /// Actions from in-game overlay frames, for the main window to apply.
     pending: Vec<Action>,
@@ -182,6 +196,8 @@ impl Overlay {
         let hotkey = HotKey::new(Some(Modifiers::SHIFT), Code::Tab);
         let hotkey_id = hotkey.id();
         let manager = GlobalHotKeyManager::new().map_err(|e| tracing::warn!("global hotkeys unavailable: {e}")).ok();
+        #[cfg(target_os = "linux")]
+        let _ = &manager; // Linux uses `hotkey_x11` instead.
         let (flag, repaint) = (pressed.clone(), ctx.clone());
         GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
             if e.id == hotkey_id && e.state == HotKeyState::Pressed {
@@ -201,7 +217,9 @@ impl Overlay {
         Self {
             open: false,
             suspended: false,
+            #[cfg(not(target_os = "linux"))]
             manager,
+            #[cfg(not(target_os = "linux"))]
             hotkey,
             registered: false,
             enabled: false,
@@ -240,6 +258,10 @@ impl Overlay {
             achievement_notifications: Default::default(),
             achievement_window_visible: false,
             preview: std::env::args().find_map(|a| a.strip_prefix("--overlay-open=").map(String::from)),
+            custom_dir: None,
+            custom_game: None,
+            #[cfg(target_os = "linux")]
+            grabber: None,
             ingame: None,
             pending: Vec::new(),
             fps: None,
@@ -266,6 +288,54 @@ impl Overlay {
         }
     }
 
+    /// The running non-Steam shortcut lives in `dir` (its folder isn't in the
+    /// Steam library read from disk).
+    pub fn set_custom_dir(&mut self, app_id: AppId, dir: std::path::PathBuf) {
+        if self.game.is_some_and(|(id, _)| id == app_id) {
+            self.custom_dir = Some((app_id, dir));
+        }
+    }
+
+    /// Name and art for a non-Steam shortcut, from its launch (no Steam app
+    /// data exists for it).
+    pub fn set_custom_game(&mut self, app_id: AppId, name: String, art: String) {
+        if self.game.is_some_and(|(id, _)| id == app_id) {
+            self.custom_game = Some((app_id, name, art));
+        }
+    }
+
+    /// Whether the running game is a non-Steam shortcut.
+    pub fn is_custom(&self, app_id: AppId) -> bool {
+        self.custom_game.as_ref().is_some_and(|(id, _, _)| *id == app_id)
+    }
+
+    /// The running game's name, from Steam or from the shortcut.
+    pub fn game_name(&self, state: &client::State) -> String {
+        if let Some((id, name, _)) = &self.custom_game
+            && self.game.is_some_and(|(game, _)| game == *id)
+        {
+            return name.clone();
+        }
+        self.game.and_then(|(id, _)| state.app_name(id).map(String::from)).unwrap_or_default()
+    }
+
+    /// The shortcut's capsule/hero, when it has one.
+    pub fn game_art(&self) -> Option<String> {
+        let (id, _, art) = self.custom_game.as_ref()?;
+        self.game.is_some_and(|(game, _)| game == *id).then(|| art.clone()).filter(|a| !a.is_empty())
+    }
+
+    /// Folder of the running game, for the foreground probe.
+    pub fn game_dir(&self, local: &local::LocalState) -> Option<std::path::PathBuf> {
+        let (id, _) = self.game?;
+        if let Some((custom_id, dir)) = &self.custom_dir
+            && *custom_id == id
+        {
+            return Some(dir.clone());
+        }
+        local.games.iter().find(|g| g.app_id == id).map(|g| g.install_dir.clone())
+    }
+
     /// Shift+Tab is only grabbed while the game's own window is in front
     /// (see `sync_hotkey`), so it keeps working normally everywhere else
     /// and the overlay never pops up over other apps.
@@ -273,6 +343,8 @@ impl Overlay {
         self.flush_notes();
         let same_app = self.game.is_some_and(|(id, _)| id == app_id);
         self.game = Some((app_id, Instant::now()));
+        self.custom_dir = None;
+        self.custom_game = None;
         self.achievement_notifications.start(app_id);
         self.asked = false;
         self.enabled = enabled;
@@ -351,12 +423,27 @@ impl Overlay {
             repaint_fallback(ctx);
         }
         let want = fallback && self.enabled && ((self.open && !self.suspended) || self.game_front);
-        let Some(m) = &self.manager else { return };
-        if want && !self.registered {
-            self.registered = m.register(self.hotkey).map_err(|e| tracing::warn!("Shift+Tab: {e}")).is_ok();
-        } else if !want && self.registered {
-            let _ = m.unregister(self.hotkey);
-            self.registered = false;
+        #[cfg(target_os = "linux")]
+        {
+            if want && self.grabber.is_none() {
+                self.grabber = crate::hotkey_x11::Grabber::start(self.pressed.clone(), ctx.clone());
+                if self.grabber.is_none() {
+                    tracing::warn!("Shift+Tab: couldn't grab the key on X11");
+                }
+            } else if !want && self.grabber.is_some() {
+                self.grabber = None;
+            }
+            self.registered = self.grabber.is_some();
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let Some(m) = &self.manager else { return };
+            if want && !self.registered {
+                self.registered = m.register(self.hotkey).map_err(|e| tracing::warn!("Shift+Tab: {e}")).is_ok();
+            } else if !want && self.registered {
+                let _ = m.unregister(self.hotkey);
+                self.registered = false;
+            }
         }
     }
 
@@ -368,6 +455,8 @@ impl Overlay {
         self.achievement_notifications = Default::default();
         self.achievement_window_visible = false;
         self.game = None;
+        self.custom_dir = None;
+        self.custom_game = None;
         self.pressed.store(false, Ordering::Relaxed);
         self.foreground_check = None;
         self.game_hypr_addr = None;
@@ -392,6 +481,11 @@ impl Overlay {
             w.pinned = false;
         }
         if self.registered {
+            #[cfg(target_os = "linux")]
+            {
+                self.grabber = None;
+            }
+            #[cfg(not(target_os = "linux"))]
             if let Some(m) = &self.manager {
                 let _ = m.unregister(self.hotkey);
             }
@@ -641,8 +735,16 @@ fn foreground_probe(dir: &std::path::Path) -> ForegroundProbe {
             };
         }
     }
+    // X11/XWayland games (most Linux games) through the X input focus, and
+    // native Wayland games through niri's own focus report. Either one
+    // matching the game folder is enough.
+    let x11_pid = x11::active_window().and_then(x11::window_pid);
+    let niri_pid = if crate::niri::is_available() { crate::niri::focused_pid() } else { None };
     ForegroundProbe {
-        in_game: foreground_is_in(dir),
+        in_game: [x11_pid, niri_pid]
+            .into_iter()
+            .flatten()
+            .any(|pid| pid != our_pid && process_in(pid, dir)),
         game_window: None,
         hypr_window: None,
     }
@@ -753,10 +855,34 @@ mod x11 {
         r.value32()?.next()
     }
 
-    /// The window the window manager says is in front.
+    /// The top-level window under the X input focus, else the one the window
+    /// manager says is in front. Wayland compositors like niri don't set
+    /// `_NET_ACTIVE_WINDOW` on XWayland, but they do focus the client's X
+    /// window, so the input focus is the reliable source there.
     pub fn active_window() -> Option<u32> {
         let x = x()?.lock().ok()?;
+        if let Ok(reply) = x.conn.get_input_focus().ok()?.reply()
+            && reply.focus != 0
+            && reply.focus != 1
+            && reply.focus != x.root
+            && let Some(top) = toplevel(&x, reply.focus)
+        {
+            return Some(top);
+        }
         property_u32(&x, x.root, x.active, AtomEnum::WINDOW).filter(|w| *w != 0)
+    }
+
+    /// Walk up to the window whose parent is the root (toolkits often focus a
+    /// child window; `_NET_WM_PID` lives on the top level).
+    fn toplevel(x: &X, mut window: u32) -> Option<u32> {
+        for _ in 0..16 {
+            let tree = x.conn.query_tree(window).ok()?.reply().ok()?;
+            if tree.parent == 0 || tree.parent == x.root {
+                return Some(window);
+            }
+            window = tree.parent;
+        }
+        None
     }
 
     /// The process that owns a window (`_NET_WM_PID`).
@@ -823,6 +949,12 @@ fn poll_ingame(app: &mut SteamApp, ctx: &egui::Context) {
     for conn in client::ingame::take_new() {
         if app.overlay.game.is_some_and(|(id, _)| id != conn.app_id) {
             tracing::info!("in-game overlay from app {} while {:?} runs; using it anyway", conn.app_id, app.overlay.game);
+        }
+        // A game whose renderer connects is running: make sure the overlay
+        // knows it (non-Steam shortcuts launched outside the online loop).
+        if app.overlay.game.is_none() || app.overlay.game.is_some_and(|(id, _)| id != conn.app_id) {
+            tracing::info!("in-game overlay: app {} connected, showing its game state", conn.app_id);
+            app.overlay.game_started(conn.app_id, client::app_overlay_enabled(conn.app_id));
         }
         let session = {
             let themes = app.themes.lock().unwrap();
@@ -1017,9 +1149,9 @@ pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
         app.registry.navigate(page, arg);
     }
     poll_ingame(app, ctx);
-    if let Some((id, _)) = app.overlay.game {
-        let dir = app.local.games.iter().find(|g| g.app_id == id).map(|g| g.install_dir.as_path());
-        app.overlay.sync_hotkey(dir, ctx, &app._rt);
+    if app.overlay.game.is_some() {
+        let dir = app.overlay.game_dir(&app.local);
+        app.overlay.sync_hotkey(dir.as_deref(), ctx, &app._rt);
     }
     if app.overlay.pressed.swap(false, Ordering::Relaxed) && app.overlay.registered {
         app.overlay.toggle();
@@ -1038,9 +1170,9 @@ pub fn logic(app: &mut SteamApp, ctx: &egui::Context) {
         repaint_fallback(ctx);
     }
     if app.overlay.ingame.is_none() {
-        if let Some((id, _)) = app.overlay.game {
-            let dir = app.local.games.iter().find(|g| g.app_id == id).map(|g| g.install_dir.as_path());
-            app.overlay.sync_hotkey(dir, ctx, &app._rt);
+        if app.overlay.game.is_some() {
+            let dir = app.overlay.game_dir(&app.local);
+            app.overlay.sync_hotkey(dir.as_deref(), ctx, &app._rt);
             let toggled = if app.overlay.pressed.swap(false, Ordering::Relaxed) {
                 app.overlay.toggle();
                 true
@@ -1381,8 +1513,9 @@ fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     match app.overlay.game {
         Some((id, since)) => {
             let (r, resp) = c.allocate_exact_size(vec2(118.0, 55.0), Sense::click());
-            let name = app.state.app_name(id).unwrap_or("").to_string();
-            w::image_or_title(&c, t, r, &art::header(id), &name, CornerRadius::same(4));
+            let name = app.overlay.game_name(&app.state);
+            let cover = app.overlay.game_art().unwrap_or_else(|| art::header(id));
+            w::image_or_title(&c, t, r, &cover, &name, CornerRadius::same(4));
             if resp.on_hover_text(t!("Game overview")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                 let s = app.overlay.win_mut(Win::Overview);
                 s.open = !s.open;
@@ -1402,6 +1535,7 @@ fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     }
     // Window buttons in the middle, like Steam's toolbar.
     let game = app.overlay.game.map(|g| g.0);
+    let custom = game.is_some_and(|id| app.overlay.is_custom(id));
     let mid = Rect::from_center_size(strip.center(), vec2(800.0, STRIP));
     let mut m = ui.new_child(egui::UiBuilder::new().max_rect(mid).layout(Layout::left_to_right(Align::Center)));
     m.spacing_mut().item_spacing.x = 6.0;
@@ -1415,7 +1549,10 @@ fn top_strip(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     };
     if game.is_some() {
         toggle(&mut m, Win::Overview, icons::CONTROLLER, t!("Overview"), 0);
-        toggle(&mut m, Win::Achievements, icons::TROPHY, t!("Achievements"), 0);
+        // A non-Steam shortcut has no Steam achievements.
+        if !custom {
+            toggle(&mut m, Win::Achievements, icons::TROPHY, t!("Achievements"), 0);
+        }
     }
     toggle(&mut m, Win::Friends, icons::USERS, t!("Friends"), unread);
     toggle(&mut m, Win::Notes, icons::NOTE, t!("Notes"), 0);
@@ -1666,13 +1803,15 @@ fn ov_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme, win: Win, title
 
 fn overview_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
     let Some((id, since)) = app.overlay.game else { return };
-    let name = app.state.app_name(id).unwrap_or("").to_string();
+    let name = app.overlay.game_name(&app.state);
+    let custom = app.overlay.is_custom(id);
     let pos = pos2(40.0, STRIP + 40.0);
     ov_window(app, ctx, t, Win::Overview, &t!("Game overview"), pos, vec2(460.0, 600.0), |app, ui| {
         egui::ScrollArea::vertical().id_salt("ov-overview").auto_shrink([false, false]).show(ui, |ui| {
             let wdt = ui.available_width();
             let (r, _) = ui.allocate_exact_size(vec2(wdt, wdt * 215.0 / 460.0), Sense::hover());
-            w::image_or_title(ui, t, r, &art::header(id), &name, t.corner_small());
+            let cover = app.overlay.game_art().unwrap_or_else(|| art::header(id));
+            w::image_or_title(ui, t, r, &cover, &name, t.corner_small());
             ui.add_space(8.0);
             ui.label(w::text_bold(&name, 18.0, t.text));
             ui.add_space(4.0);
@@ -1695,8 +1834,11 @@ fn overview_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
                     ui.end_row();
                 }
             });
-            // Achievements.
+            // Achievements (the shortcut has none).
             ui.add_space(10.0);
+            if custom {
+                ui.label(w::text(t!("This game has no achievements."), 12.5, t.text_faint));
+            } else {
             match app.state.achievements.get(&id).copied() {
                 Some((done, all)) if all > 0 => {
                     ui.horizontal(|ui| {
@@ -1718,23 +1860,27 @@ fn overview_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
                     ui.label(w::text(t!("Loading achievements…"), 12.5, t.text_faint));
                 }
             }
-            // Links, like the overview's shortcuts in Steam.
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                use crate::builtin::hub::{HubTab, View};
-                if w::button(ui, t, Some(icons::STOREFRONT), t!("Store page"), w::Kind::Ghost, w::Size::Sm).clicked() {
-                    open_store(app, id);
-                }
-                for (icon, label, view) in [
-                    (icons::USERS, t!("Community hub"), View::Hub { app: id, tab: HubTab::All }),
-                    (icons::BOOKS, t!("Guides"), View::Guides(id)),
-                    (icons::CHATS, t!("Discussions"), View::Forum { app: id, forum: String::new() }),
-                ] {
-                    if w::button(ui, t, Some(icon), label, w::Kind::Ghost, w::Size::Sm).clicked() {
-                        open_community(app, view, true);
+            }
+            // Links, like the overview's shortcuts in Steam (none for a
+            // non-Steam shortcut: it has no store or community page).
+            if !custom {
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    use crate::builtin::hub::{HubTab, View};
+                    if w::button(ui, t, Some(icons::STOREFRONT), t!("Store page"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                        open_store(app, id);
                     }
-                }
-            });
+                    for (icon, label, view) in [
+                        (icons::USERS, t!("Community hub"), View::Hub { app: id, tab: HubTab::All }),
+                        (icons::BOOKS, t!("Guides"), View::Guides(id)),
+                        (icons::CHATS, t!("Discussions"), View::Forum { app: id, forum: String::new() }),
+                    ] {
+                        if w::button(ui, t, Some(icon), label, w::Kind::Ghost, w::Size::Sm).clicked() {
+                            open_community(app, view, true);
+                        }
+                    }
+                });
+            }
         });
     });
 }

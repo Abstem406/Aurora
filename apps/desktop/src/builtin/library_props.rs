@@ -1,9 +1,9 @@
 //! The game Properties window (a separate OS window, like Steam's).
 
 use ui::widgets::EditMenu;
-use super::{GameSettings, Library};
+use super::{CustomGame, GameSettings, Library};
 use client::Command;
-use egui::{Align, Layout, Margin, Sense, Ui, vec2};
+use egui::{Align, Align2, Layout, Margin, Sense, Ui, vec2};
 use extensions::{Action, Ctx};
 use i18n::t;
 use model::{AppId, InstalledGame, OwnedApp, art};
@@ -23,9 +23,13 @@ pub enum PropTab {
     Workshop,
     Privacy,
     Customization,
+    /// Steam Play (Linux only): which Proton runs this game, like Steam's
+    /// Properties → Compatibility.
+    #[cfg(not(windows))]
+    Compatibility,
 }
 
-const TABS: [(PropTab, &str); 9] = [
+const TABS: [(PropTab, &str); 8] = [
     (PropTab::General, "General"),
     (PropTab::Updates, "Updates"),
     (PropTab::Files, "Installed files"),
@@ -34,13 +38,27 @@ const TABS: [(PropTab, &str); 9] = [
     (PropTab::Controller, "Controller"),
     (PropTab::Workshop, "Workshop"),
     (PropTab::Privacy, "Privacy"),
-    (PropTab::Customization, "Customization"),
 ];
+
+/// The tabs shown on this platform. Linux gets Steam's Compatibility tab
+/// (the Windows build has no Proton), right after DLC.
+fn tabs() -> Vec<(PropTab, &'static str)> {
+    let mut tabs = Vec::from(TABS);
+    #[cfg(not(windows))]
+    {
+        let at = tabs.iter().position(|(tab, _)| *tab == PropTab::Dlc).map(|i| i + 1).unwrap_or(tabs.len());
+        tabs.insert(at, (PropTab::Compatibility, "Compatibility"));
+    }
+    tabs
+}
 
 #[derive(Default)]
 pub struct Props {
     pub app: AppId,
     pub tab: PropTab,
+    /// When set, these are the properties of a non-Steam shortcut (an index
+    /// into the library's `custom` list), not of a Steam app.
+    pub shortcut: Option<usize>,
     pub workshop: Option<Arc<Mutex<Option<Vec<RemoteItem>>>>>,
     /// Workshop tab: search, sort, and items picked for batch unsubscribe.
     pub ws_search: String,
@@ -51,6 +69,13 @@ pub struct Props {
     pub ws_selected: std::collections::BTreeSet<u64>,
     pub ws_confirm: bool,
     pub dlc_search: String,
+    /// Artwork kind ("capsule", "hero", "logo") shown in the big edit view.
+    pub art_edit: Option<String>,
+    /// Last error from changing the artwork (shown in Customization).
+    pub art_error: Option<String>,
+    /// Manually typed artwork path per kind (capsule/hero/logo), as a
+    /// fallback when the native file dialog cannot be used.
+    pub art_paths: std::collections::BTreeMap<String, String>,
     pub(super) storage_dialog: Option<super::super::storage_ui::StorageDialog>,
 }
 
@@ -77,7 +102,7 @@ static CUSTOM_ART_CACHE: std::sync::LazyLock<
     Mutex<std::collections::HashMap<(AppId, u8), (Option<String>, std::time::Instant)>>,
 > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
-fn invalidate_custom_art(app: AppId, kind: &str) {
+pub(super) fn invalidate_custom_art(app: AppId, kind: &str) {
     if let Some(k) = custom_art_kind_id(kind) {
         if let Ok(mut map) = CUSTOM_ART_CACHE.lock() {
             map.remove(&(app, k));
@@ -85,13 +110,63 @@ fn invalidate_custom_art(app: AppId, kind: &str) {
     }
 }
 
-fn probe_custom_art(app: AppId, kind: &str) -> Option<String> {
-    let dir = client::store::config_dir().join("custom-art").join(app.to_string());
+fn custom_art_root(app: AppId) -> std::path::PathBuf {
+    client::store::config_dir().join("custom-art").join(app.to_string())
+}
+
+/// The user can keep a custom picture but temporarily fall back to the
+/// theme/Steam art for that part (Capsule / Background / Logo).
+fn custom_art_disabled(app: AppId, kind: &str) -> bool {
+    custom_art_root(app).join(format!("{kind}.off")).is_file()
+}
+
+pub(super) fn has_custom_art_file(app: AppId, kind: &str) -> bool {
+    let dir = custom_art_root(app);
     ["png", "jpg", "jpeg", "webp"]
-        .iter()
-        .map(|ext| dir.join(format!("{kind}.{ext}")))
-        .find(|p| p.exists())
-        .map(|p| format!("file://{}", p.display().to_string().replace('\\', "/")))
+        .into_iter()
+        .any(|ext| dir.join(format!("{kind}.{ext}")).is_file())
+}
+
+fn set_custom_art_disabled(app: AppId, kind: &str, disabled: bool) -> Result<(), String> {
+    let dir = ensure_real_custom_art_dir(app)?;
+    let path = dir.join(format!("{kind}.off"));
+    if disabled {
+        std::fs::write(path, b"off\n").map_err(|e| e.to_string())
+    } else {
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+}
+
+/// The user can hide the logo even when the Steam/custom logo exists.
+pub fn logo_hidden(app: AppId) -> bool {
+    custom_art_root(app).join("logo.hidden").is_file()
+}
+
+pub fn set_logo_hidden(app: AppId, hidden: bool) -> Result<(), String> {
+    let dir = ensure_real_custom_art_dir(app)?;
+    let path = dir.join("logo.hidden");
+    if hidden {
+        std::fs::write(path, b"hidden\n").map_err(|e| e.to_string())
+    } else {
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+}
+
+pub(super) fn probe_custom_art(app: AppId, kind: &str) -> Option<String> {
+    if custom_art_disabled(app, kind) {
+        return None;
+    }
+    let dir = custom_art_root(app);
+    let ext = ["png", "jpg", "jpeg", "webp"]
+        .into_iter()
+        .find(|ext| dir.join(format!("{kind}.{ext}")).is_file())?;
+    let url = crate::custom_art::custom_url(app, kind, ext);
+    // Every place that draws this picture reads the crop from the URL, so
+    // register it before the first draw (and refresh it with the file probe).
+    w::set_cover_crop(&url, load_custom_art_crop(app, kind));
+    Some(url)
 }
 
 /// Custom art the user picked for a game (capsule, hero, logo).
@@ -117,22 +192,196 @@ pub fn custom_art(app: AppId, kind: &str) -> Option<String> {
 }
 
 pub fn capsule(app: AppId) -> String {
-    custom_art(app, "capsule").unwrap_or_else(|| art::capsule(app))
+    let url = custom_art(app, "capsule").unwrap_or_else(|| art::capsule(app));
+    w::set_cover_crop(&url, load_custom_art_crop(app, "capsule"));
+    url
 }
 pub fn hero(app: AppId) -> String {
-    custom_art(app, "hero").unwrap_or_else(|| art::hero(app))
+    let url = custom_art(app, "hero").unwrap_or_else(|| art::hero(app));
+    w::set_cover_crop(&url, load_custom_art_crop(app, "hero"));
+    url
 }
 pub fn logo(app: AppId) -> String {
-    custom_art(app, "logo").unwrap_or_else(|| art::logo(app))
+    let url = custom_art(app, "logo").unwrap_or_else(|| art::logo(app));
+    w::set_cover_crop(&url, load_custom_art_crop(app, "logo"));
+    url
+}
+
+/// Art for a non-Steam shortcut: the image picked in Aurora, else the grid
+/// image the official Steam client already has for that shortcut
+/// (`userdata/<account>/config/grid/<shortcut id>…`).
+pub fn non_steam_art(app: AppId, steam_app_id: Option<u32>, account: u32, kind: &str) -> Option<String> {
+    if let Some(url) = custom_art(app, kind) {
+        w::set_cover_crop(&url, load_custom_art_crop(app, kind));
+        return Some(url);
+    }
+    // A capsule also works as a page background when there is no hero image.
+    if kind == "hero" && let Some(url) = custom_art(app, "capsule") {
+        w::set_cover_crop(&url, load_custom_art_crop(app, kind));
+        return Some(url);
+    }
+    let app_id = steam_app_id.filter(|&id| id != 0)?;
+    let root = local::find_steam_root()?;
+    let userdata = root.join("userdata");
+    let mut dirs = vec![userdata.join(account.to_string())];
+    if let Ok(entries) = std::fs::read_dir(&userdata) {
+        for dir in entries.flatten().map(|e| e.path()) {
+            if dir != userdata.join(account.to_string()) {
+                dirs.push(dir);
+            }
+        }
+    }
+    let suffixes: &[&str] = match kind {
+        "capsule" => &["p.png", "p.jpg", "_library_600x900.jpg", ".png", ".jpg"],
+        "hero" => &["_hero.png", "_hero.jpg", ".png", ".jpg", "p.png", "p.jpg"],
+        "logo" => &["_logo.png", "_logo.jpg"],
+        _ => return None,
+    };
+    for dir in dirs {
+        let grid = dir.join("config").join("grid");
+        let account = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if account.is_empty() || !account.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        for suffix in suffixes {
+            let file = format!("{app_id}{suffix}");
+            if grid.join(&file).is_file() {
+                let url = crate::custom_art::steam_grid_url(account, &file);
+                w::set_cover_crop(&url, load_custom_art_crop(app, kind));
+                return Some(url);
+            }
+        }
+    }
+    None
+}
+
+/// The tabs of a non-Steam shortcut's Properties window. No Proton on
+/// Windows; no Updates/Files/DLC/Workshop because Steam doesn't manage it.
+fn shortcut_tabs() -> Vec<(PropTab, &'static str)> {
+    let mut tabs = vec![(PropTab::General, "General")];
+    #[cfg(not(windows))]
+    tabs.push((PropTab::Compatibility, "Compatibility"));
+    tabs.push((PropTab::Customization, "Customization"));
+    tabs
 }
 
 impl Library {
+    /// Properties for a non-Steam shortcut: name, launch options, Proton and
+    /// artwork. Steam's own Properties window for a shortcut has the same
+    /// shape.
+    pub(super) fn shortcut_properties_window(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx, index: usize) {
+        let Some(game) = self.custom.get(index).cloned() else {
+            self.props = None;
+            return;
+        };
+        let key = client::non_steam_id(&game.exe, game.steam_app_id);
+        let title = self.custom.get(index).map(|g| g.name.clone()).unwrap_or_else(|| game.name.clone());
+        let builder = egui::ViewportBuilder::default()
+            .with_title(&title)
+            .with_app_id("SteamInRust") // same Wayland app id as the main window: niri blur rules apply
+            .with_inner_size([820.0, 620.0])
+            .with_min_inner_size([640.0, 460.0]);
+        let mut close = false;
+        ui.ctx().show_viewport_immediate(egui::ViewportId::from_hash_of(("shortcut-props", index)), builder, |ui, _| {
+            if ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+                close = true;
+            }
+            egui::Panel::left("shortcut-props-nav")
+                .exact_size(210.0)
+                .resizable(false)
+                .frame(egui::Frame::new().fill(t.chrome).inner_margin(Margin::same(14)))
+                .show(ui, |ui| {
+                    let current = self.props.as_ref().map(|p| p.tab).unwrap_or_default();
+                    for (tab, label) in shortcut_tabs() {
+                        let r = ui.add(egui::Button::selectable(current == tab, w::text_medium(i18n::tr_dyn(label), 14.0, t.text)).min_size(vec2(ui.available_width(), 34.0)));
+                        if r.clicked() {
+                            if let Some(p) = &mut self.props {
+                                p.tab = tab;
+                            }
+                        }
+                    }
+                });
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg).inner_margin(Margin::same(22))).show(ui, |ui| {
+                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                    let tab = self.props.as_ref().map(|p| p.tab).unwrap_or_default();
+                    ui.label(w::text_bold(i18n::tr_dyn(shortcut_tabs().iter().find(|x| x.0 == tab).map(|x| x.1).unwrap_or("")), 24.0, t.text));
+                    ui.add_space(10.0);
+                    match tab {
+                        PropTab::General => self.shortcut_tab_general(ui, t, index, &game, key),
+                        #[cfg(not(windows))]
+                        PropTab::Compatibility => self.non_steam_compatibility(ui, t, ctx, &game),
+                        PropTab::Customization => {
+                            let account = (ctx.state.steam_id & 0xFFFF_FFFF) as u32;
+                            self.tab_custom_with(ui, t, key, Some((game.steam_app_id, account)));
+                        }
+                        _ => {}
+                    }
+                });
+            });
+        });
+        if close {
+            self.props = None;
+        }
+    }
+
+    fn shortcut_tab_general(&mut self, ui: &mut Ui, t: &Theme, index: usize, game: &CustomGame, key: AppId) {
+        section(ui, t, t!("Name"), t!("Shown in the library sidebar and on this page."), |ui| {
+            if let Some(g) = self.custom.get_mut(index) {
+                ui.add(egui::TextEdit::singleline(&mut g.name).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0))).with_edit_menu();
+            }
+        });
+        section(
+            ui,
+            t,
+            t!("Launch options"),
+            t!("Extra arguments added when the game starts. As in Steam, %command% stands for the program: MANGOHUD=1 gamemoderun %command% -novid"),
+            |ui| {
+                if let Some(g) = self.custom.get_mut(index) {
+                    ui.add(egui::TextEdit::singleline(&mut g.args).hint_text("-novid").desired_width(f32::INFINITY).margin(vec2(10.0, 8.0))).with_edit_menu();
+                }
+            },
+        );
+        section(ui, t, t!("Program"), t!("The executable Aurora starts."), |ui| {
+            ui.add(egui::Label::new(w::text(&game.exe, 12.5, t.text).monospace()).wrap());
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if w::button(ui, t, Some(icons::FOLDER), t!("Browse local files"), w::Kind::Secondary, w::Size::Sm).clicked()
+                    && let Some(dir) = std::path::Path::new(game.exe.trim().trim_matches('"')).parent()
+                {
+                    local::open_folder(dir);
+                }
+                #[cfg(not(windows))]
+                if let Some(pfx) = client::non_steam_compat_data(&game.exe, game.steam_app_id)
+                    && w::button(ui, t, Some(icons::FOLDER), t!("Browse Proton prefix"), w::Kind::Secondary, w::Size::Sm).clicked()
+                {
+                    local::open_folder(&pfx);
+                }
+            });
+            ui.add_space(8.0);
+            let proton = client::app_proton(key)
+                .map(|name| client::proton_choices().into_iter().find(|c| c.name.eq_ignore_ascii_case(&name)).map(|c| c.display).unwrap_or(name))
+                .unwrap_or_else(|| t!("Automatic").to_string());
+            ui.label(w::text(t!("Proton: {version}", version = proton), 12.5, t.text_dim));
+            if let Some(steam_id) = game.steam_app_id.filter(|&id| id != 0) {
+                ui.label(w::text(t!("Steam shortcut id: {id}", id = steam_id), 12.0, t.text_faint));
+            }
+        });
+    }
+
     pub(super) fn properties_window(&mut self, ui: &Ui, t: &Theme, ctx: &mut Ctx) {
+        if let Some(index) = self.props.as_ref().and_then(|p| p.shortcut) {
+            self.shortcut_properties_window(ui, t, ctx, index);
+            return;
+        }
         let Some(app_id) = self.props.as_ref().map(|p| p.app) else { return };
         let name = ctx.state.app_name(app_id).map(String::from).or_else(|| ctx.local.games.iter().find(|g| g.app_id == app_id).map(|g| g.name.clone())).unwrap_or_default();
         let installed = ctx.local.games.iter().find(|g| g.app_id == app_id).cloned();
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&app_id)).cloned();
-        let builder = egui::ViewportBuilder::default().with_title(&name).with_inner_size([860.0, 620.0]).with_min_inner_size([700.0, 480.0]);
+        let builder = egui::ViewportBuilder::default()
+            .with_title(&name)
+            .with_app_id("SteamInRust") // same Wayland app id as the main window: niri blur rules apply
+            .with_inner_size([860.0, 620.0])
+            .with_min_inner_size([700.0, 480.0]);
         let mut close = false;
         ui.ctx().show_viewport_immediate(egui::ViewportId::from_hash_of(("props", app_id)), builder, |ui, _| {
             if ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
@@ -144,7 +393,7 @@ impl Library {
                 .frame(egui::Frame::new().fill(t.chrome).inner_margin(Margin::same(14)))
                 .show(ui, |ui| {
                     let current = self.props.as_ref().map(|p| p.tab).unwrap_or_default();
-                    for (tab, label) in TABS {
+                    for (tab, label) in tabs() {
                         let r = ui.add(egui::Button::selectable(current == tab, w::text_medium(i18n::tr_dyn(label), 14.0, t.text)).min_size(vec2(ui.available_width(), 34.0)));
                         if r.clicked() {
                             if let Some(p) = &mut self.props {
@@ -154,9 +403,9 @@ impl Library {
                     }
                 });
             egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg).inner_margin(Margin::same(22))).show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
                     let tab = self.props.as_ref().map(|p| p.tab).unwrap_or_default();
-                    ui.label(w::text_bold(i18n::tr_dyn(TABS.iter().find(|x| x.0 == tab).map(|x| x.1).unwrap_or("")), 24.0, t.text));
+                    ui.label(w::text_bold(i18n::tr_dyn(tabs().iter().find(|x| x.0 == tab).map(|x| x.1).unwrap_or("")), 24.0, t.text));
                     ui.add_space(10.0);
                     match tab {
                         PropTab::General => {
@@ -171,6 +420,8 @@ impl Library {
                         PropTab::Workshop => self.tab_workshop(ui, t, ctx, app_id, installed.as_ref()),
                         PropTab::Privacy => self.tab_privacy(ui, t, app_id),
                         PropTab::Customization => self.tab_custom(ui, t, app_id),
+                        #[cfg(not(windows))]
+                        PropTab::Compatibility => self.tab_compatibility(ui, t, ctx, app_id, installed.as_ref(), owned.as_ref()),
                     }
                 });
             });
@@ -781,6 +1032,120 @@ impl Library {
         });
     }
 
+    /// Steam Play on Linux: which Proton runs this game, like Steam's
+    /// Properties → Compatibility tab (including downloading a version).
+    #[cfg(not(windows))]
+    fn tab_compatibility(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, installed: Option<&InstalledGame>, owned: Option<&OwnedApp>) {
+        let choices = client::proton_choices();
+        let current = client::app_proton(app);
+        // (runs natively without a choice, the Windows build is installed too)
+        let native = installed.zip(owned).and_then(|(g, o)| client::native_build(o, &g.install_dir));
+        let needs_windows = native.is_some_and(|(_, windows)| !windows);
+        let default_label = match client::default_proton(app) {
+            Some(tool) => t!("Default Proton ({tool})", tool = tool),
+            None => t!("Default Proton").to_string(),
+        };
+        section(
+            ui,
+            t,
+            t!("Compatibility"),
+            t!("Choose how Aurora runs this game. Automatic follows Steam's own choice; picking Proton downloads the Windows build when the game only has its Linux files."),
+            |ui| {
+                let mut choice = current.clone().unwrap_or_default();
+                let mut changed = false;
+                changed |= w::radio_value(ui, t, &mut choice, String::new(), t!("Automatic (Steam's choice)")).changed();
+                if native.is_some() {
+                    changed |= w::radio_value(ui, t, &mut choice, client::NATIVE.to_string(), t!("Native (Linux)")).changed();
+                }
+                changed |= w::radio_value(ui, t, &mut choice, client::DEFAULT_PROTON.to_string(), default_label.as_str()).changed();
+                for build in choices.iter().filter(|c| c.installed) {
+                    changed |= w::radio_value(ui, t, &mut choice, build.name.clone(), build.display.as_str()).changed();
+                }
+                if changed {
+                    client::set_app_proton(app, (!choice.is_empty()).then_some(choice.clone()));
+                    if needs_windows && !choice.is_empty() && choice != client::NATIVE {
+                        self.queue_windows_build(ctx, app);
+                    }
+                }
+                let available: Vec<&client::ProtonChoice> = choices.iter().filter(|c| !c.installed).collect();
+                if !available.is_empty() {
+                    ui.add_space(14.0);
+                    ui.label(w::text_medium(t!("Download a Proton version"), 13.0, t.text));
+                    for build in available {
+                        ui.horizontal(|ui| {
+                            ui.label(w::text(&build.display, 13.5, t.text));
+                            if w::button(ui, t, Some(icons::DOWNLOAD), t!("Download"), w::Kind::Secondary, w::Size::Sm).clicked()
+                                && let Some(app_id) = build.app_id
+                            {
+                                ctx.send(Command::InstallCompatTool {
+                                    app_id,
+                                    internal: build.name.clone(),
+                                    display: build.display.clone(),
+                                    for_app: Some(app),
+                                });
+                            }
+                        });
+                    }
+                }
+                if needs_windows {
+                    ui.add_space(8.0);
+                    ui.label(w::text(t!("Picking a Proton version downloads the Windows build of this game too."), 12.0, t.text_faint));
+                }
+            },
+        );
+    }
+
+    /// Steam Play for a non-Steam shortcut (a Windows .exe): which Proton
+    /// runs it, like a game's Properties → Compatibility.
+    #[cfg(not(windows))]
+    pub(super) fn non_steam_compatibility(&self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, game: &CustomGame) {
+        let key = client::non_steam_id(&game.exe, game.steam_app_id);
+        let current = client::app_proton(key);
+        let choices = client::proton_choices();
+        let default_label = match client::default_proton(key) {
+            Some(tool) => t!("Default Proton ({tool})", tool = tool),
+            None => t!("Default Proton").to_string(),
+        };
+        section(
+            ui,
+            t,
+            t!("Compatibility"),
+            t!("Choose which Proton runs this Windows program. Automatic uses Aurora's global choice."),
+            |ui| {
+                let mut choice = current.clone().unwrap_or_default();
+                let mut changed = false;
+                changed |= w::radio_value(ui, t, &mut choice, String::new(), t!("Automatic (global)")).changed();
+                changed |= w::radio_value(ui, t, &mut choice, client::DEFAULT_PROTON.to_string(), default_label.as_str()).changed();
+                for build in choices.iter().filter(|c| c.installed) {
+                    changed |= w::radio_value(ui, t, &mut choice, build.name.clone(), build.display.as_str()).changed();
+                }
+                if changed {
+                    client::set_app_proton(key, (!choice.is_empty()).then_some(choice.clone()));
+                }
+                let available: Vec<&client::ProtonChoice> = choices.iter().filter(|c| !c.installed).collect();
+                if !available.is_empty() {
+                    ui.add_space(14.0);
+                    ui.label(w::text_medium(t!("Download a Proton version"), 13.0, t.text));
+                    for build in available {
+                        ui.horizontal(|ui| {
+                            ui.label(w::text(&build.display, 13.5, t.text));
+                            if w::button(ui, t, Some(icons::DOWNLOAD), t!("Download"), w::Kind::Secondary, w::Size::Sm).clicked()
+                                && let Some(app_id) = build.app_id
+                            {
+                                ctx.send(Command::InstallCompatTool {
+                                    app_id,
+                                    internal: build.name.clone(),
+                                    display: build.display.clone(),
+                                    for_app: Some(key),
+                                });
+                            }
+                        });
+                    }
+                }
+            },
+        );
+    }
+
     fn tab_workshop(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app: AppId, installed: Option<&InstalledGame>) {
         let Some(g) = installed else {
             ui.label(w::text(t!("This game isn't installed."), 14.0, t.text_dim));
@@ -996,21 +1361,46 @@ impl Library {
     }
 
     fn tab_custom(&mut self, ui: &mut Ui, t: &Theme, app: AppId) {
+        self.tab_custom_with(ui, t, app, None);
+    }
+
+    /// Artwork editor. `shortcut` gives the Steam shortcut id and account so
+    /// a non-Steam game can preview the grid art Steam already has for it.
+    fn tab_custom_with(&mut self, ui: &mut Ui, t: &Theme, app: AppId, shortcut: Option<(Option<u32>, u32)>) {
+        if let Some(err) = self.props.as_ref().and_then(|p| p.art_error.clone()) {
+            w::panel(t).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(w::text(err, 13.0, t.danger));
+            });
+            ui.add_space(8.0);
+        }
+        let mut error_update: Option<Option<String>> = None;
         for (kind, title, body, size) in [
             ("capsule", t!("Capsule"), t!("Shown in the library grid and collections. Best at 600 × 900."), vec2(100.0, 150.0)),
             ("hero", t!("Background"), t!("Shown at the top of the game's page. Best at 3840 × 1240."), vec2(220.0, 71.0)),
             ("logo", t!("Logo"), t!("Shown over the background. Transparent PNG works best."), vec2(220.0, 80.0)),
         ] {
+            let has_file = has_custom_art_file(app, kind);
+            let has_custom = custom_art(app, kind).is_some();
             w::panel(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let url = match kind {
-                        "capsule" => capsule(app),
-                        "hero" => hero(app),
-                        _ => logo(app),
+                    let url = match shortcut {
+                        Some((steam_app_id, account)) => non_steam_art(app, steam_app_id, account, kind).unwrap_or_default(),
+                        None => match kind {
+                            "capsule" => capsule(app),
+                            "hero" => hero(app),
+                            _ => logo(app),
+                        },
                     };
-                    let (r, _) = ui.allocate_exact_size(size, Sense::hover());
-                    if !w::paint_cover(ui, r, &url, t.corner_small()) {
+                    let mut crop = if kind == "logo" { w::logo_crop(w::cover_crop(&url)) } else { w::cover_crop(&url).unwrap_or_default() };
+                    let (r, preview) = ui.allocate_exact_size(size, Sense::drag());
+                    let painted = if kind == "logo" {
+                        w::paint_logo(ui, r, &url, Align2::LEFT_BOTTOM, w::cover_crop(&url))
+                    } else {
+                        w::paint_cover(ui, r, &url, t.corner_small())
+                    };
+                    if !painted {
                         w::placeholder(ui, t, r, "", t.corner_small());
                     }
                     ui.vertical(|ui| {
@@ -1019,33 +1409,257 @@ impl Library {
                         ui.horizontal(|ui| {
                             if w::button(ui, t, Some(icons::IMAGE), t!("Change"), w::Kind::Secondary, w::Size::Sm).clicked() {
                                 if let Some(src) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp"]).pick_file() {
-                                    let ctx_clone = ui.ctx().clone();
-                                    let kind = kind.to_string();
-                                    std::thread::spawn(move || {
-                                        if install_custom_art(&src, app, &kind).is_ok() {
-                                            invalidate_custom_art(app, &kind);
-                                            ctx_clone.forget_all_images();
-                                            ctx_clone.request_repaint();
+                                    match install_custom_art(&src, app, kind) {
+                                        Ok(()) => {
+                                            invalidate_custom_art(app, kind);
+                                            // Re-probe: a picture saved with another extension gets a fresh URL.
+                                            if let Some(url) = probe_custom_art(app, kind) {
+                                                w::set_cover_crop(&url, None);
+                                            }
+                                            ui.ctx().forget_all_images();
+                                            ui.ctx().request_repaint();
+                                            error_update = Some(None);
                                         }
-                                    });
+                                        Err(e) => {
+                                            tracing::warn!("custom art install failed: {e}");
+                                            error_update = Some(Some(t!("Couldn't change the artwork: {error}", error = e)));
+                                        }
+                                    }
                                 }
                             }
-                            let has_custom = custom_art(app, kind).is_some();
-                            if ui.add_enabled_ui(has_custom, |ui| w::button(ui, t, None, t!("Reset"), w::Kind::Ghost, w::Size::Sm)).inner.clicked() {
-                                let ctx_clone = ui.ctx().clone();
-                                let kind = kind.to_string();
-                                std::thread::spawn(move || {
-                                    reset_custom_art(app, &kind);
-                                    invalidate_custom_art(app, &kind);
-                                    ctx_clone.forget_all_images();
-                                    ctx_clone.request_repaint();
-                                });
+                            if has_file {
+                                let mut enabled = !custom_art_disabled(app, kind);
+                                if w::check(ui, t, &mut enabled, t!("Use custom image")).changed() {
+                                    match set_custom_art_disabled(app, kind, !enabled) {
+                                        Ok(()) => {
+                                            invalidate_custom_art(app, kind);
+                                            ui.ctx().forget_all_images();
+                                            ui.ctx().request_repaint();
+                                            error_update = Some(None);
+                                        }
+                                        Err(e) => error_update = Some(Some(t!("Couldn't change the artwork: {error}", error = e))),
+                                    }
+                                }
+                            }
+                            if ui.add_enabled_ui(has_file, |ui| w::button(ui, t, None, t!("Reset"), w::Kind::Ghost, w::Size::Sm)).inner.clicked() {
+                                reset_custom_art(app, kind);
+                                invalidate_custom_art(app, kind);
+                                ui.ctx().forget_all_images();
+                                ui.ctx().request_repaint();
+                                error_update = Some(None);
+                            }
+                            if w::button(ui, t, Some(icons::SLIDERS), t!("Edit view"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                                if let Some(p) = self.props.as_mut() {
+                                    p.art_edit = Some(kind.to_string());
+                                }
+                            }
+                            if has_custom && w::button(ui, t, None, t!("Center"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                                let mut c = w::cover_crop(&url).unwrap_or_default();
+                                c.cx = 0.5;
+                                c.cy = 0.5;
+                                w::set_cover_crop(&url, Some(c));
+                                let _ = save_custom_art_crop(app, kind, c);
+                                ui.ctx().request_repaint();
+                            }
+                        });
+                        if kind == "logo" {
+                            let mut visible = !logo_hidden(app);
+                            if w::check(ui, t, &mut visible, t!("Show logo")).changed() {
+                                match set_logo_hidden(app, !visible) {
+                                    Ok(()) => {
+                                        ui.ctx().request_repaint();
+                                        error_update = Some(None);
+                                    }
+                                    Err(e) => error_update = Some(Some(t!("Couldn't change the artwork: {error}", error = e))),
+                                }
+                            }
+                        }
+                        // Fallback when the native dialog can't be used: paste
+                        // the image path (e.g. copied from the file manager).
+                        let mut path = self.props.as_ref().and_then(|p| p.art_paths.get(kind)).cloned().unwrap_or_default();
+                        ui.horizontal(|ui| {
+                            ui.label(w::text(t!("Location"), 12.0, t.text_dim));
+                            let te = ui.add(
+                                egui::TextEdit::singleline(&mut path)
+                                    .desired_width(230.0)
+                                    .hint_text("/home/…/imagen.png (PNG/JPG/WebP)"),
+                            );
+                            if te.changed() {
+                                if let Some(p) = self.props.as_mut() {
+                                    p.art_paths.insert(kind.to_string(), path.clone());
+                                }
+                            }
+                            if w::button(ui, t, None, t!("Use path"), w::Kind::Ghost, w::Size::Sm).clicked() && !path.trim().is_empty() {
+                                match install_custom_art(std::path::Path::new(path.trim()), app, kind) {
+                                    Ok(()) => {
+                                        invalidate_custom_art(app, kind);
+                                        if let Some(url) = probe_custom_art(app, kind) {
+                                            w::set_cover_crop(&url, None);
+                                        }
+                                        ui.ctx().forget_all_images();
+                                        ui.ctx().request_repaint();
+                                        error_update = Some(None);
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!("custom art path failed: {e}");
+                                        error_update = Some(Some(t!("Couldn't change the artwork: {error}", error = e)));
+                                    }
+                                }
                             }
                         });
                     });
+                    if preview.clicked() {
+                        if let Some(p) = self.props.as_mut() {
+                            p.art_edit = Some(kind.to_string());
+                        }
+                    }
+                    preview.context_menu(|ui| {
+                        ui.set_min_width(180.0);
+                        if w::menu_item(ui, t, icons::SLIDERS, t!("Edit view")).clicked() {
+                            if let Some(p) = self.props.as_mut() {
+                                p.art_edit = Some(kind.to_string());
+                            }
+                            ui.close();
+                        }
+                    });
+                    // Drag the preview to pan the picture while it is zoomed.
+                    if has_custom && preview.dragged() {
+                        let d = preview.drag_delta();
+                        let z = crop.zoom.max(1.0);
+                        crop.cx -= d.x / (r.width() * z);
+                        crop.cy -= d.y / (r.height() * z);
+                        crop = crop.sanitized();
+                        w::set_cover_crop(&url, Some(crop));
+                        let _ = save_custom_art_crop(app, kind, crop);
+                        ui.ctx().request_repaint();
+                    }
                 });
             });
             ui.add_space(8.0);
+        }
+        self.art_edit_modal(ui.ctx(), t, app, shortcut);
+        if let Some(err) = error_update {
+            if let Some(p) = &mut self.props {
+                p.art_error = err;
+            }
+        }
+    }
+
+    /// Big, focused artwork editor: drag to pan, scroll to zoom. Works for
+    /// the cover, the page background and the logo.
+    fn art_edit_modal(&mut self, ctx: &egui::Context, t: &Theme, app: AppId, shortcut: Option<(Option<u32>, u32)>) {
+        let Some(kind) = self.props.as_ref().and_then(|p| p.art_edit.clone()) else {
+            return;
+        };
+        let url = match shortcut {
+            Some((steam_app_id, account)) => non_steam_art(app, steam_app_id, account, &kind).unwrap_or_default(),
+            None => match kind.as_str() {
+                "capsule" => capsule(app),
+                "hero" => hero(app),
+                _ => logo(app),
+            },
+        };
+        if url.is_empty() {
+            if let Some(p) = &mut self.props {
+                p.art_edit = None;
+            }
+            return;
+        }
+        let mut crop = if kind == "logo" { w::logo_crop(w::cover_crop(&url)) } else { w::cover_crop(&url).unwrap_or_default() };
+        let zoom_min = if kind == "logo" { 0.25 } else { 1.0 };
+        let mut open = true;
+        let mut done = false;
+        let mut changed = false;
+        egui::Window::new(t!("Edit artwork"))
+            .id(egui::Id::unique(("art-edit", app, &kind)))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(660.0);
+                let (want_w, want_h) = match kind.as_str() {
+                    "capsule" => (300.0, 450.0),
+                    "hero" => (620.0, 200.0),
+                    _ => (580.0, 220.0),
+                };
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(want_w, want_h), egui::Sense::drag());
+                ui.painter().rect_filled(rect, t.corner_small(), t.bg);
+                let painted = if kind == "logo" {
+                    w::paint_logo(ui, rect, &url, egui::Align2::LEFT_BOTTOM, Some(crop))
+                } else {
+                    w::paint_cover(ui, rect, &url, t.corner_small())
+                };
+                if !painted {
+                    w::placeholder(ui, t, rect, "", t.corner_small());
+                }
+                if resp.hovered() {
+                    let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                    if scroll.abs() > 0.1 {
+                        crop.zoom = (crop.zoom * (1.0 + scroll * 0.002)).clamp(zoom_min, 4.0);
+                        changed = true;
+                    }
+                }
+                if resp.dragged() {
+                    let d = resp.drag_delta();
+                    if kind == "logo" {
+                        // The logo moves across the free space at its current size.
+                        if let Some(target) = w::logo_target(ui, rect, &url, egui::Align2::LEFT_BOTTOM, Some(crop)) {
+                            let free = rect.size() - target.size();
+                            if free.x.abs() > 1.0 {
+                                crop.cx += d.x / free.x;
+                            }
+                            if free.y.abs() > 1.0 {
+                                crop.cy += d.y / free.y;
+                            }
+                        }
+                    } else {
+                        let z = crop.zoom.max(1.0);
+                        crop.cx -= d.x / (rect.width() * z);
+                        crop.cy -= d.y / (rect.height() * z);
+                    }
+                    changed = true;
+                }
+                if changed {
+                    crop = crop.sanitized();
+                    w::set_cover_crop(&url, Some(crop));
+                    let _ = save_custom_art_crop(app, &kind, crop);
+                    ui.ctx().request_repaint();
+                }
+                ui.add_space(6.0);
+                ui.label(w::text(t!("Drag to move. Scroll to zoom."), 12.0, t.text_dim));
+                let mut slider_changed = false;
+                slider_changed |= ui.add(egui::Slider::new(&mut crop.zoom, zoom_min..=4.0).text(t!("Zoom"))).changed();
+                slider_changed |= ui.add(egui::Slider::new(&mut crop.cx, 0.0..=1.0).text(t!("Horizontal"))).changed();
+                slider_changed |= ui.add(egui::Slider::new(&mut crop.cy, 0.0..=1.0).text(t!("Vertical"))).changed();
+                if slider_changed {
+                    crop = crop.sanitized();
+                    w::set_cover_crop(&url, Some(crop));
+                    let _ = save_custom_art_crop(app, &kind, crop);
+                    ui.ctx().request_repaint();
+                }
+                ui.horizontal(|ui| {
+                    if w::button(ui, t, Some(icons::REFRESH), t!("Reset position"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                        w::set_cover_crop(&url, None);
+                        let _ = save_custom_art_crop(app, &kind, w::CoverCrop::default());
+                        ui.ctx().request_repaint();
+                    }
+                    if w::button(ui, t, None, t!("Center"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                        crop.cx = 0.5;
+                        crop.cy = 0.5;
+                        w::set_cover_crop(&url, Some(crop));
+                        let _ = save_custom_art_crop(app, &kind, crop);
+                        ui.ctx().request_repaint();
+                    }
+                    if w::button(ui, t, None, t!("Done"), w::Kind::Primary, w::Size::Sm).clicked() {
+                        done = true;
+                    }
+                });
+            });
+        if done || !open {
+            if let Some(p) = &mut self.props {
+                p.art_edit = None;
+            }
         }
     }
 }
@@ -1093,7 +1707,37 @@ fn ensure_real_custom_art_dir(app: AppId) -> Result<std::path::PathBuf, String> 
     Ok(dir)
 }
 
-fn reset_custom_art(app: AppId, kind: &str) {
+fn crop_path(app: AppId, kind: &str) -> std::path::PathBuf {
+    client::store::config_dir().join("custom-art").join(app.to_string()).join(format!("{kind}.pos"))
+}
+
+/// Position picked in Customization (`zoom cx cy`), or `None` for centered.
+fn load_custom_art_crop(app: AppId, kind: &str) -> Option<w::CoverCrop> {
+    let text = std::fs::read_to_string(crop_path(app, kind)).ok()?;
+    let mut parts = text.split_whitespace();
+    let zoom = parts.next()?.parse().ok()?;
+    let cx = parts.next()?.parse().ok()?;
+    let cy = parts.next()?.parse().ok()?;
+    let crop = w::CoverCrop { zoom, cx, cy }.sanitized();
+    (!crop.is_default()).then_some(crop)
+}
+
+pub(super) fn save_custom_art_crop(app: AppId, kind: &str, crop: w::CoverCrop) -> Result<(), String> {
+    let crop = crop.sanitized();
+    let path = crop_path(app, kind);
+    if crop.is_default() {
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    }
+    let _guard = CUSTOM_ART_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = ensure_real_custom_art_dir(app)?;
+    let tmp = dir.join(format!("{kind}.pos.tmp"));
+    std::fs::write(&tmp, format!("{:.4} {:.4} {:.4}\n", crop.zoom, crop.cx, crop.cy)).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub(super) fn reset_custom_art(app: AppId, kind: &str) {
     if !matches!(kind, "capsule" | "hero" | "logo") {
         return;
     }
@@ -1108,13 +1752,18 @@ fn reset_custom_art(app: AppId, kind: &str) {
             let _ = std::fs::remove_file(p);
         }
     }
+    let _ = std::fs::remove_file(dir.join(format!("{kind}.pos")));
+    let _ = std::fs::remove_file(dir.join(format!("{kind}.off")));
+    if kind == "logo" {
+        let _ = std::fs::remove_file(dir.join("logo.hidden"));
+    }
 }
 
 /// Validate and copy a user-selected custom art image into Aurora's config
 /// directory: allowlists image extension & magic bytes, refuses symlinks and
 /// files larger than 16 MiB, stages via exclusive unique temp files, serializes
 /// against concurrent Change/Reset, and preserves old art until rename succeeds.
-fn install_custom_art(src: &std::path::Path, app: AppId, kind: &str) -> Result<(), String> {
+pub(super) fn install_custom_art(src: &std::path::Path, app: AppId, kind: &str) -> Result<(), String> {
     use std::io::{Read, Write};
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1128,8 +1777,11 @@ fn install_custom_art(src: &std::path::Path, app: AppId, kind: &str) -> Result<(
         .map(|e| e.to_ascii_lowercase())
         .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp"))
         .ok_or_else(|| "unsupported custom art extension".to_string())?;
-    let pre = std::fs::symlink_metadata(src).map_err(|e| e.to_string())?;
-    if pre.file_type().is_symlink() || !pre.is_file() {
+    // The native file chooser (or the xdg document portal) can hand us a
+    // symlink; resolve it and read the real regular file.
+    let src = std::fs::canonicalize(src).map_err(|e| e.to_string())?;
+    let pre = std::fs::metadata(&src).map_err(|e| e.to_string())?;
+    if !pre.is_file() {
         return Err("custom art source must be a regular file".into());
     }
     #[cfg(windows)]
@@ -1154,7 +1806,7 @@ fn install_custom_art(src: &std::path::Path, app: AppId, kind: &str) -> Result<(
         use std::os::windows::fs::OpenOptionsExt;
         opts.custom_flags(0x0020_0000);
     }
-    let file = opts.open(src).map_err(|e| e.to_string())?;
+    let file = opts.open(&src).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() || meta.len() > MAX_CUSTOM_ART_BYTES {
         return Err("custom art must be a regular file <= 16 MiB".into());
@@ -1208,6 +1860,13 @@ fn install_custom_art(src: &std::path::Path, app: AppId, kind: &str) -> Result<(
         if std::fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
             let _ = std::fs::remove_file(p);
         }
+    }
+    // A new picture starts centered; the old crop was for the old picture.
+    let _ = std::fs::remove_file(dir.join(format!("{kind}.pos")));
+    // A freshly picked picture is enabled, even if this kind was toggled off.
+    let _ = std::fs::remove_file(dir.join(format!("{kind}.off")));
+    if kind == "logo" {
+        let _ = std::fs::remove_file(dir.join("logo.hidden"));
     }
     Ok(())
 }
