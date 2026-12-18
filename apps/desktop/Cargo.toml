@@ -63,3 +63,5 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 # Shift+Tab overlay: which window is in front (X11/XWayland, where games run).
 x11rb = "0.13"
+# KDE/X11 window blur property (window_effects/x11.rs).
+x11-dl = "2.21"

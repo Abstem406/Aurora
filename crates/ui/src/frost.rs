@@ -1,0 +1,231 @@
+//! A frosted backdrop for in-window popups (context menus, combo boxes).
+//!
+//! egui draws popups inside the same window, so the compositor's window blur
+//! (Wayland background-effect, KWin, DWM) cannot blur what is directly behind
+//! a menu: it only sees the window as a whole. This keeps a cheap, blurred copy
+//! of the app's own framebuffer and paints it under popup rectangles.
+//!
+//! The window is transparent, so the copy only contains the app's pixels, not
+//! the desktop wallpaper. The alpha ramp therefore fades the frost out over
+//! glass (the compositor's blurred wallpaper shows through) and keeps it over
+//! opaque content (text, covers, artwork). That is enough to blur the game
+//! list text that used to be readable through a context menu, without making
+//! the whole window a black rectangle: full-screen overlays (the cover viewer)
+//! are deliberately skipped.
+
+use egui::{Color32, ColorImage, Context, Id, LayerId, Order, Pos2, Rect, TextureHandle, TextureOptions};
+
+const REFRESH: std::time::Duration = std::time::Duration::from_millis(500);
+const TARGET_W: usize = 420;
+
+struct Cache {
+    texture: Option<TextureHandle>,
+    pending: bool,
+    last_request: Option<std::time::Instant>,
+    captures: u32,
+}
+
+static CACHE: std::sync::Mutex<Cache> =
+    std::sync::Mutex::new(Cache { texture: None, pending: false, last_request: None, captures: 0 });
+
+/// Kept for callers; menus no longer need a frame-wide modal notice.
+pub fn note_modal(_ctx: &Context) {}
+
+/// Paint the frosted backdrop under in-window popups, or keep the copy fresh.
+pub fn paint(ctx: &Context, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let content = ctx.content_rect();
+    if !content.is_positive() {
+        return;
+    }
+
+    let mut rects = Vec::new();
+    for layer in ctx.memory(|m| m.areas().visible_layer_ids()) {
+        if layer.order != Order::Foreground {
+            continue;
+        }
+        let Some(resp) = ctx.read_response(layer.id) else { continue };
+        let rect = resp.rect.intersect(content);
+        if !rect.is_positive() || !rect.is_finite() {
+            continue;
+        }
+        // Full-screen lightboxes are not menus; painting an opaque copy of the
+        // framebuffer there caused the old black modal background.
+        if rect.width() >= content.width() * 0.9 && rect.height() >= content.height() * 0.9 {
+            continue;
+        }
+        rects.push(rect.expand(1.0).intersect(content));
+    }
+
+    if rects.is_empty() {
+        request_capture(ctx);
+        return;
+    }
+
+    let (texture, captures) = {
+        let cache = CACHE.lock().unwrap();
+        (cache.texture.clone(), cache.captures)
+    };
+    // The first capture can be an early/opaque frame; wait for the second.
+    if captures < 2 {
+        return;
+    }
+    let Some(texture) = texture else { return };
+    let painter = ctx.layer_painter(LayerId::new(Order::Middle, Id::unique("aurora-frost")));
+    let radius = ctx.global_style().visuals.window_corner_radius.nw as f32;
+    for rect in rects {
+        paint_rounded(&painter, texture.id(), content, rect, radius);
+    }
+}
+
+fn request_capture(ctx: &Context) {
+    let mut cache = CACHE.lock().unwrap();
+    let stale = cache.last_request.is_none_or(|t| t.elapsed() >= REFRESH);
+    if cache.pending || !stale {
+        return;
+    }
+    cache.pending = true;
+    cache.last_request = Some(std::time::Instant::now());
+    drop(cache);
+
+    let ctx2 = ctx.clone();
+    ctx.request_screenshot(move |image| {
+        let ctx = ctx2;
+        // A black buffer (hidden/early frame) would paint black menus.
+        let colored = image
+            .pixels
+            .iter()
+            .step_by(16)
+            .filter(|p| p.r() > 8 || p.g() > 8 || p.b() > 8)
+            .take(8)
+            .count();
+        let mut cache = CACHE.lock().unwrap();
+        cache.pending = false;
+        if colored < 8 {
+            return;
+        }
+        let small = downscale(&image);
+        let texture = ctx.load_texture("aurora-frost", small, TextureOptions::LINEAR);
+        cache.texture = Some(texture);
+        cache.captures = cache.captures.saturating_add(1);
+        ctx.request_repaint();
+    });
+}
+
+/// Downscale (which averages away detail), blur, and keep alpha.
+fn downscale(src: &ColorImage) -> ColorImage {
+    let (sw, sh) = (src.size[0].max(1), src.size[1].max(1));
+    let step = (sw as f32 / TARGET_W as f32).ceil().clamp(1.0, 16.0) as usize;
+    let w = (sw / step).max(1);
+    let h = (sh / step).max(1);
+    let mut pixels = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let (mut r, mut g, mut b, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+            for sy in 0..step {
+                let py = y * step + sy;
+                if py >= sh {
+                    break;
+                }
+                for sx in 0..step {
+                    let px = x * step + sx;
+                    if px >= sw {
+                        break;
+                    }
+                    let p = src.pixels[py * sw + px];
+                    r += p.r() as u32;
+                    g += p.g() as u32;
+                    b += p.b() as u32;
+                    a += p.a() as u32;
+                    n += 1;
+                }
+            }
+            let n = n.max(1);
+            let (r, g, b, a) = (r / n, g / n, b / n, a / n);
+            // Transparent glass stays clear (the compositor blur shows through);
+            // opaque content gets the frost.
+            let out_a = (((a.saturating_sub(110)) * 255) / 145).min(255);
+            let scale = |c: u32| (c * out_a / a.max(1)).min(out_a) as u8;
+            pixels.push(Color32::from_rgba_premultiplied(scale(r), scale(g), scale(b), out_a as u8));
+        }
+    }
+    blur(&mut pixels, w, h, 2);
+    ColorImage::new([w, h], pixels)
+}
+
+/// Paint the frost through a rounded rectangle, matching the menu frame.
+fn paint_rounded(painter: &egui::Painter, texture: egui::TextureId, content: Rect, rect: Rect, radius: f32) {
+    let r = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
+    let uv = |p: Pos2| Pos2::new(
+        (p.x - content.left()) / content.width().max(1.0),
+        (p.y - content.top()) / content.height().max(1.0),
+    );
+    if r <= 0.5 {
+        painter.with_clip_rect(rect).image(texture, content, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        return;
+    }
+    let mut pts = Vec::with_capacity(32);
+    let corners = [
+        (Pos2::new(rect.left() + r, rect.top() + r), std::f32::consts::PI, 1.5 * std::f32::consts::PI),
+        (Pos2::new(rect.right() - r, rect.top() + r), 1.5 * std::f32::consts::PI, 2.0 * std::f32::consts::PI),
+        (Pos2::new(rect.right() - r, rect.bottom() - r), 0.0, 0.5 * std::f32::consts::PI),
+        (Pos2::new(rect.left() + r, rect.bottom() - r), 0.5 * std::f32::consts::PI, std::f32::consts::PI),
+    ];
+    for (c, a0, a1) in corners {
+        for i in 0..=6 {
+            let a = a0 + (a1 - a0) * i as f32 / 6.0;
+            pts.push(Pos2::new(c.x + r * a.cos(), c.y + r * a.sin()));
+        }
+    }
+    let mut mesh = egui::Mesh::with_texture(texture);
+    let center = rect.center();
+    mesh.vertices.push(egui::epaint::Vertex { pos: center, uv: uv(center), color: Color32::WHITE });
+    for p in &pts {
+        mesh.vertices.push(egui::epaint::Vertex { pos: *p, uv: uv(*p), color: Color32::WHITE });
+    }
+    let n = pts.len() as u32;
+    for i in 0..n {
+        mesh.add_triangle(0, i + 1, (i + 1) % n + 1);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+fn blur(pixels: &mut [Color32], w: usize, h: usize, radius: i32) {
+    if radius <= 0 || w == 0 || h == 0 {
+        return;
+    }
+    let mut tmp = vec![Color32::TRANSPARENT; pixels.len()];
+    let r = radius;
+    for y in 0..h {
+        for x in 0..w {
+            let (mut rr, mut gg, mut bb, mut aa, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+            for dx in -r..=r {
+                let px = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
+                let p = pixels[y * w + px];
+                rr += p.r() as u32;
+                gg += p.g() as u32;
+                bb += p.b() as u32;
+                aa += p.a() as u32;
+                n += 1;
+            }
+            tmp[y * w + x] = Color32::from_rgba_premultiplied((rr / n) as u8, (gg / n) as u8, (bb / n) as u8, (aa / n) as u8);
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let (mut rr, mut gg, mut bb, mut aa, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+            for dy in -r..=r {
+                let py = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
+                let p = tmp[py * w + x];
+                rr += p.r() as u32;
+                gg += p.g() as u32;
+                bb += p.b() as u32;
+                aa += p.a() as u32;
+                n += 1;
+            }
+            pixels[y * w + x] = Color32::from_rgba_premultiplied((rr / n) as u8, (gg / n) as u8, (bb / n) as u8, (aa / n) as u8);
+        }
+    }
+}

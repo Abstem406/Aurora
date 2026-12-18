@@ -2,6 +2,7 @@
 //! [`Theme`] and build with [`widgets`], so a theme change restyles everything.
 
 pub mod brand;
+pub mod frost;
 pub mod icons;
 pub mod native;
 pub mod native_style;

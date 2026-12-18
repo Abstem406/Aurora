@@ -6,6 +6,8 @@ mod autoscroll;
 mod bigpicture;
 mod builtin;
 mod chrome;
+mod crash;
+mod custom_art;
 mod demo;
 mod friends_window;
 mod image_cache;
@@ -21,10 +23,15 @@ mod taskbar;
 mod theme_renderer;
 #[cfg(target_os = "linux")]
 mod hyprland;
+#[cfg(target_os = "linux")]
+mod hotkey_x11;
+#[cfg(target_os = "linux")]
+mod niri;
 mod tray;
 #[cfg(target_os = "linux")]
 mod tray_linux;
 mod updater;
+mod window_effects;
 #[cfg(target_os = "linux")]
 mod wayland_activate;
 
@@ -55,6 +62,11 @@ fn main() -> eframe::Result {
     }
 
     init_logging();
+    crash::install_panic_hook();
+    if !separate {
+        crash::report_previous_crash();
+        crash::mark_running();
+    }
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -63,7 +75,10 @@ fn main() -> eframe::Result {
             .with_inner_size([560.0, 400.0])
             // Our own title bar (see chrome.rs) instead of the Windows one.
             .with_decorations(false)
-            .with_transparent(true)
+            // Windows has no tested native blur backend: keep it opaque so
+            // the desktop never shows through unblurred. Linux keeps the
+            // compositor blur behind the translucent glass.
+            .with_transparent(!cfg!(windows))
             .with_icon(std::sync::Arc::new(ui::brand::window_icon(256))),
         // The app keeps the main window's geometry itself (app.rs): eframe's
         // copy would reopen the small sign-in window at the main size.
@@ -72,7 +87,14 @@ fn main() -> eframe::Result {
     };
     // "SteamInRust" names the settings folder (and Wayland app id): kept so
     // existing settings carry over to Aurora.
-    ui::native::run("SteamInRust", options, Box::new(move |cc| Ok(Box::new(app::SteamApp::new(cc, link)))))
+    let result = ui::native::run("SteamInRust", options, Box::new(move |cc| Ok(Box::new(app::SteamApp::new(cc, link)))));
+    if let Err(error) = &result {
+        crash::report_fatal(&format!("{error}"));
+    }
+    if !separate {
+        crash::mark_clean_exit();
+    }
+    result
 }
 
 /// glibc's malloc raises its mmap threshold (up to 32 MiB) each time a big
