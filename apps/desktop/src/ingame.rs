@@ -48,6 +48,7 @@ impl Session {
         egui_extras::install_image_loaders(&ctx);
         ui::install_fonts_for_theme(&ctx, false, theme.weight_preset, fonts);
         crate::image_cache::ImageCache::install(&ctx, rt.handle().clone());
+        crate::custom_art::install(&ctx);
         theme.apply(&ctx);
         no_animations(&ctx);
         let wake_at: Arc<Mutex<Option<Instant>>> = Arc::default();

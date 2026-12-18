@@ -129,6 +129,11 @@ pub enum Action {
     ReloadThemes,
     /// Set a user-configurable option on an installed theme.
     SetThemeOption { theme_id: String, key: String, value: String },
+    /// A non-Steam shortcut started from the library: treat it like a game
+    /// in the overlay. `dir` lets the fallback know when it is in front.
+    CustomGameStarted { app_id: model::AppId, dir: String, name: String, art: String },
+    /// That non-Steam shortcut's process ended.
+    CustomGameStopped { app_id: model::AppId },
     /// Toggle compact single-column library Small Mode.
     ToggleSmallMode,
     /// Enter Big Picture Mode.

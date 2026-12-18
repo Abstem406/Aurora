@@ -43,6 +43,24 @@ struct Slot {
 
 type Tokens = Arc<Mutex<HashMap<String, Slot>>>;
 
+/// The overlay port and token table of the one IPC server, so launches that
+/// don't go through the online loop (non-Steam shortcuts) can register a
+/// token and hand their Vulkan layer the endpoint.
+#[cfg(not(windows))]
+static OVERLAY_PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+static OVERLAY_TOKENS: std::sync::OnceLock<Tokens> = std::sync::OnceLock::new();
+
+/// Overlay port and a fresh launch token for `app_id`, for a game the UI
+/// starts itself. Linux only: the Vulkan layer connects over loopback TCP.
+#[cfg(not(windows))]
+pub fn overlay_endpoint(app_id: AppId) -> Option<(u16, String)> {
+    let port = *OVERLAY_PORT.get()?;
+    let tokens = OVERLAY_TOKENS.get()?;
+    let token = random_hex();
+    tokens.lock().ok()?.insert(token.clone(), Slot { app_id, events: Default::default(), notify: Arc::default() });
+    Some((port, token))
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         if let Some(t) = &self.task {
@@ -139,6 +157,13 @@ impl Server {
                 }
             }
         };
+        // Remember the endpoint for launches made outside the online loop
+        // (non-Steam shortcuts): their Vulkan layer needs the same token check.
+        #[cfg(not(windows))]
+        if let Some(port) = name.split_once('/').and_then(|(_, p)| p.parse::<u16>().ok()) {
+            let _ = OVERLAY_PORT.set(port);
+            let _ = OVERLAY_TOKENS.set(tokens.clone());
+        }
         (Server { name, tokens, task }, rx)
     }
 

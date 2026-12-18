@@ -170,6 +170,8 @@ pub struct ThemeOverrides {
     pub weight_preset: Option<ui::WeightPreset>,
     pub font_scale: Option<f32>,
     pub widget_style: Option<ui::WidgetStyle>,
+    /// Draw a dark outline around friend-list text (glass themes).
+    pub text_shadow: Option<bool>,
 }
 
 impl ThemeOverrides {
@@ -249,6 +251,9 @@ impl ThemeOverrides {
         }
         if let Some(v) = self.widget_style {
             theme.widget_style = v;
+        }
+        if let Some(v) = self.text_shadow {
+            theme.text_shadow = v;
         }
     }
 }
@@ -545,8 +550,26 @@ pub fn apply_color_target(
         "danger" => theme.danger = color,
         "discount" => theme.discount = color,
         "background.tint" => background.tint = Some(ThemeColor(color)),
+        // Recolour every glass panel while keeping its alpha, so the
+        // Transparency slider still decides how much backdrop shows.
+        "glass_tint" => {
+            let [r, g, b, _] = color.to_srgba_unmultiplied();
+            let set = |c: Color32| Color32::from_rgba_unmultiplied(r, g, b, c.a());
+            theme.bg = set(theme.bg);
+            theme.chrome = set(theme.chrome);
+            theme.surface = set(theme.surface);
+            theme.surface_hover = set(theme.surface_hover);
+            theme.raised = set(theme.raised);
+        }
         _ => {}
     }
+}
+
+/// `c` with its alpha reduced by a transparency factor (0 keeps it, 1 clears).
+fn fade_color(c: Color32, transparency: f32) -> Color32 {
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    let a = (c.a() as f32 * (1.0 - transparency.clamp(0.0, 1.0))).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
 pub fn apply_slider_target(
@@ -563,6 +586,46 @@ pub fn apply_slider_target(
         "radius" => theme.radius = value.round().clamp(0.0, 255.0) as u8,
         "font_scale" => theme.font_scale = value.clamp(0.75, 1.5),
         "background.opacity" => background.opacity = value.clamp(0.0, 1.0),
+        // 0 = solid panels, 1 = fully transparent: a glass/transparency
+        // slider for themes with a full-window backdrop.
+        "glass" => {
+            // Global transparency: scale each panel's own alpha, so the
+            // theme keeps its hierarchy (menus more solid than panels) and
+            // only the amount of backdrop showing changes.
+            let factor = 1.0 - value.clamp(0.0, 1.0);
+            let scale = |c: Color32, extra: f32| {
+                let [r, g, b, _] = c.to_srgba_unmultiplied();
+                let a = (c.a() as f32 * factor * extra).round().clamp(0.0, 255.0) as u8;
+                Color32::from_rgba_unmultiplied(r, g, b, a)
+            };
+            theme.bg = scale(theme.bg, 1.0);
+            theme.chrome = scale(theme.chrome, 1.0);
+            theme.surface = scale(theme.surface, 1.0);
+            theme.surface_hover = scale(theme.surface_hover, 1.0);
+            theme.raised = scale(theme.raised, 1.0);
+            // Borders are already subtle: halve them so they don't become the
+            // loudest thing in the window at low transparency.
+            theme.border = scale(theme.border, 0.5);
+        }
+        // Extra transparency per main panel, applied by the shell/sidebars
+        // on top of the global slider.
+        "glass.left" => theme.glass_left = value.clamp(0.0, 1.0),
+        "glass.center" => theme.glass_center = value.clamp(0.0, 1.0),
+        "glass.right" => theme.glass_right = value.clamp(0.0, 1.0),
+        "glass.top" => theme.glass_top = value.clamp(0.0, 1.0),
+        "glass.bottom" => theme.glass_bottom = value.clamp(0.0, 1.0),
+        "glass.readability" => theme.glass_readability = value.clamp(0.0, 1.0),
+        "glass.menus" => theme.glass_menus = value.clamp(0.0, 1.0),
+        "glass.cards" => {
+            let t = value.clamp(0.0, 1.0);
+            theme.surface = fade_color(theme.surface, t);
+            theme.surface_hover = fade_color(theme.surface_hover, t);
+        }
+        "glass.controls" => {
+            let t = value.clamp(0.0, 1.0);
+            theme.raised = fade_color(theme.raised, t);
+            theme.surface_hover = fade_color(theme.surface_hover, t);
+        }
         _ => {}
     }
 }
@@ -747,6 +810,9 @@ impl ThemeManifest {
                 &mut layout_file,
             );
         }
+        // The floor is applied after every transparency option, so it wins
+        // even when a panel slider is at 100 %.
+        theme.apply_readability_floor();
 
         ResolvedManifestParts {
             theme,

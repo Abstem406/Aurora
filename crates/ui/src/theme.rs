@@ -71,6 +71,28 @@ pub struct Theme {
     pub native_metrics: Option<crate::native_style::NativeControlMetrics>,
     #[serde(default = "default_font_scale")]
     pub font_scale: f32,
+    /// Extra transparency for the three main panels, set by theme options:
+    /// 0 keeps the theme colour, 1 leaves only the backdrop.
+    #[serde(default)]
+    pub glass_left: f32,
+    #[serde(default)]
+    pub glass_center: f32,
+    #[serde(default)]
+    pub glass_right: f32,
+    #[serde(default)]
+    pub glass_top: f32,
+    #[serde(default)]
+    pub glass_bottom: f32,
+    /// Minimum panel alpha: keeps text readable over bright wallpapers.
+    #[serde(default)]
+    pub glass_readability: f32,
+    /// Extra transparency for context menus and popups.
+    #[serde(default)]
+    pub glass_menus: f32,
+    /// Draw a subtle dark outline around friend names/statuses so they stay
+    /// legible over bright or busy backdrops without raising the panel tint.
+    #[serde(default)]
+    pub text_shadow: bool,
 }
 
 impl Default for Theme {
@@ -122,6 +144,14 @@ impl Theme {
             widget_style: WidgetStyle::Aurora,
             native_metrics: None,
             font_scale: 1.0,
+            glass_left: 0.0,
+            glass_center: 0.0,
+            glass_right: 0.0,
+            glass_top: 0.0,
+            glass_bottom: 0.0,
+            glass_readability: 0.0,
+            glass_menus: 0.0,
+            text_shadow: false,
         }
     }
 
@@ -153,6 +183,14 @@ impl Theme {
             widget_style: WidgetStyle::Aurora,
             native_metrics: None,
             font_scale: 1.0,
+            glass_left: 0.0,
+            glass_center: 0.0,
+            glass_right: 0.0,
+            glass_top: 0.0,
+            glass_bottom: 0.0,
+            glass_readability: 0.0,
+            glass_menus: 0.0,
+            text_shadow: false,
         }
     }
 
@@ -241,6 +279,14 @@ impl Theme {
             widget_style: WidgetStyle::Aurora,
             native_metrics: None,
             font_scale: 1.0,
+            glass_left: 0.0,
+            glass_center: 0.0,
+            glass_right: 0.0,
+            glass_top: 0.0,
+            glass_bottom: 0.0,
+            glass_readability: 0.0,
+            glass_menus: 0.0,
+            text_shadow: false,
         }
     }
 
@@ -279,6 +325,14 @@ impl Theme {
             widget_style: WidgetStyle::Adwaita,
             native_metrics: None,
             font_scale: 1.0,
+            glass_left: 0.0,
+            glass_center: 0.0,
+            glass_right: 0.0,
+            glass_top: 0.0,
+            glass_bottom: 0.0,
+            glass_readability: 0.0,
+            glass_menus: 0.0,
+            text_shadow: false,
         }
     }
 
@@ -294,10 +348,52 @@ impl Theme {
                 radius: self.radius,
                 weight_preset: self.weight_preset,
                 font_scale: self.font_scale,
+                glass_left: self.glass_left,
+                glass_center: self.glass_center,
+                glass_right: self.glass_right,
+                glass_top: self.glass_top,
+                glass_bottom: self.glass_bottom,
+                glass_readability: self.glass_readability,
+                text_shadow: self.text_shadow,
                 ..preset
             },
             None => self,
         }
+    }
+
+    /// `c` with an extra transparency factor (`0` keeps it, `1` makes it
+    /// fully transparent), keeping the unpremultiplied colour.
+    pub fn glass(&self, c: Color32, extra: f32) -> Color32 {
+        let a = (c.a() as f32 * (1.0 - extra.clamp(0.0, 1.0))).round().clamp(0.0, 255.0) as u8;
+        let [r, g, b, _] = c.to_srgba_unmultiplied();
+        Color32::from_rgba_unmultiplied(r, g, b, a)
+    }
+
+    fn readability_alpha(&self) -> u8 {
+        (self.glass_readability.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+
+    /// After the theme's transparency options: lift panel/card/control
+    /// alphas to the readability floor, so white text stays legible on a
+    /// bright wallpaper even at 100 % transparency elsewhere.
+    pub fn apply_readability_floor(&mut self) {
+        let floor = self.readability_alpha();
+        if floor == 0 {
+            return;
+        }
+        let lift = |c: Color32| {
+            if c.a() < floor {
+                let [r, g, b, _] = c.to_srgba_unmultiplied();
+                Color32::from_rgba_unmultiplied(r, g, b, floor)
+            } else {
+                c
+            }
+        };
+        self.bg = lift(self.bg);
+        self.chrome = lift(self.chrome);
+        self.surface = lift(self.surface);
+        self.surface_hover = lift(self.surface_hover);
+        self.raised = lift(self.raised);
     }
 
     pub fn corner(&self) -> CornerRadius {
@@ -363,7 +459,7 @@ impl Theme {
         let mut v = if self.dark { Visuals::dark() } else { Visuals::light() };
         v.override_text_color = Some(self.text);
         v.panel_fill = self.bg;
-        v.window_fill = self.raised;
+        v.window_fill = self.glass(self.raised, self.glass_menus);
         v.window_stroke = Stroke::new(1.0, self.border);
         v.window_corner_radius = self.corner();
         v.window_shadow = egui::Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(140) };
