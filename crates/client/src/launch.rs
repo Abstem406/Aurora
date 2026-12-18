@@ -605,12 +605,20 @@ pub fn spawn_with_steamclient(app: &OwnedApp, install_dir: &Path, args: &LaunchA
 /// Start a non-Steam game the player added (program path, launch options).
 /// A path pasted with quotes ("Copy as path") works too.
 ///
-/// Linux: Windows programs run with Proton (the global choice, else Steam's
-/// default), in a prefix of their own like Steam's shortcuts; anything else
-/// runs directly (made executable first if it isn't). Windows: shortcuts,
-/// batch files and programs that need admin rights start through the shell,
-/// which gives no process to wait for (`None`).
+/// Linux: Windows programs run with Proton (the per-game choice, else the
+/// global choice, else Steam's default), in a prefix of their own like
+/// Steam's shortcuts; anything else runs directly (made executable first if
+/// it isn't). Windows: shortcuts, batch files and programs that need admin
+/// rights start through the shell, which gives no process to wait for
+/// (`None`).
 pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>) -> Result<Option<Child>, String> {
+    spawn_non_steam_with_overlay(exe, args, steam_app_id, None)
+}
+
+/// Like [`spawn_non_steam`], with Aurora's in-game overlay attached: the
+/// Vulkan layer gets the running app's overlay port and a launch token, so
+/// Shift+Tab works in the shortcut too (Linux).
+pub fn spawn_non_steam_with_overlay(exe: &str, args: &str, steam_app_id: Option<u32>, overlay: Option<(u16, &str)>) -> Result<Option<Child>, String> {
     let exe = PathBuf::from(exe.trim().trim_matches('"'));
     if !exe.exists() {
         return Err(format!("{} doesn't exist", exe.display()));
@@ -619,13 +627,13 @@ pub fn spawn_non_steam(exe: &str, args: &str, steam_app_id: Option<u32>) -> Resu
     let opts = UserOptions::parse(args);
     #[cfg(not(windows))]
     {
-        let mut cmd = linux::non_steam(&exe, &opts.args, steam_app_id)?;
+        let mut cmd = linux::non_steam(&exe, &opts.args, steam_app_id, overlay)?;
         cmd.current_dir(&dir);
         return opts.wrap(cmd).spawn().map(Some).map_err(|e| format!("couldn't start {}: {e}", exe.display()));
     }
     #[cfg(windows)]
     {
-        let _ = steam_app_id;
+        let _ = (steam_app_id, overlay);
         let ext = exe.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if ext == "exe" {
             let mut cmd = Command::new(&exe);
@@ -658,6 +666,35 @@ pub fn non_steam_compat_data(exe: &str, steam_app_id: Option<u32>) -> Option<Pat
     {
         let _ = (exe, steam_app_id);
         None
+    }
+}
+
+/// Per-game settings key for a non-Steam game: its Steam shortcut id when
+/// it has one, else the same FNV-1a id used for its Proton prefix.
+pub fn non_steam_id(exe: &str, steam_app_id: Option<u32>) -> AppId {
+    let exe = PathBuf::from(exe.trim().trim_matches('"'));
+    non_steam_id_for(&exe, steam_app_id)
+}
+
+fn non_steam_id_for(exe: &Path, steam_app_id: Option<u32>) -> AppId {
+    steam_app_id.filter(|&id| id != 0).unwrap_or_else(|| non_steam_fnv(exe))
+}
+
+fn non_steam_fnv(exe: &Path) -> AppId {
+    exe.to_string_lossy().bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193)) | 0x8000_0000
+}
+
+/// Whether a program added as a non-Steam game is a Windows one (on Linux
+/// it runs with Proton, so the Compatibility menu applies).
+pub fn non_steam_is_windows(exe: &str) -> bool {
+    #[cfg(not(windows))]
+    {
+        linux::is_windows_program(&PathBuf::from(exe.trim().trim_matches('"')))
+    }
+    #[cfg(windows)]
+    {
+        let _ = exe;
+        false
     }
 }
 
@@ -749,15 +786,20 @@ pub(crate) struct UserOptions {
 impl UserOptions {
     pub(crate) fn parse(s: &str) -> UserOptions {
         let words = shell_words(s);
-        let Some(at) = words.iter().position(|w| w.eq_ignore_ascii_case("%command%")) else {
-            return UserOptions { args: words, ..Default::default() };
-        };
-        let mut before = words[..at].iter().peekable();
+        let at = words.iter().position(|w| w.eq_ignore_ascii_case("%command%"));
+        let before_end = at.unwrap_or(words.len());
+        let mut before = words[..before_end].iter().peekable();
         let mut env = Vec::new();
         while let Some((name, value)) = before.peek().and_then(|w| w.split_once('=')).filter(|(n, _)| is_env_name(n)) {
             env.push((name.to_string(), value.to_string()));
             before.next();
         }
+        // Without `%command%` the rest is all arguments. Leading `VAR=value`
+        // is still honoured as an environment assignment (Steam's format
+        // needs `%command%`, but asking for a variable is unambiguous).
+        let Some(at) = at else {
+            return UserOptions { env, args: before.cloned().collect(), ..Default::default() };
+        };
         let wrapper = before.cloned().collect();
         // A second %command% means nothing here; drop it rather than pass it on.
         let args = words[at + 1..].iter().filter(|w| !w.eq_ignore_ascii_case("%command%")).cloned().collect();
@@ -2620,8 +2662,7 @@ fn default_proton_uncached(app: AppId) -> Option<String> {
 /// chooser. Empty off Linux or without a Steam install.
 pub fn proton_builds() -> Vec<(String, String)> {
     // Menus and Settings ask every frame; this reads every app manifest.
-    static CACHE: Mutex<Option<(Instant, Vec<(String, String)>)>> = Mutex::new(None);
-    let mut cache = CACHE.lock().unwrap();
+    let mut cache = PROTON_BUILDS_CACHE.lock().unwrap();
     if cache.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(5)) {
         let builds = match local::find_steam_root() {
             Some(root) => local::compat::compat_tools(&root).into_iter().map(|t| (t.name, t.display)).collect(),
@@ -2630,6 +2671,62 @@ pub fn proton_builds() -> Vec<(String, String)> {
         *cache = Some((Instant::now(), builds));
     }
     cache.as_ref().map(|(_, b)| b.clone()).unwrap_or_default()
+}
+
+static PROTON_BUILDS_CACHE: Mutex<Option<(Instant, Vec<(String, String)>)>> = Mutex::new(None);
+static PROTON_CHOICES_CACHE: Mutex<Option<(Instant, Vec<ProtonChoice>)>> = Mutex::new(None);
+
+/// Forget the cached lists after a tool is installed (the Compatibility menu
+/// then shows it right away).
+pub fn refresh_proton_cache() {
+    *PROTON_BUILDS_CACHE.lock().unwrap() = None;
+    *PROTON_CHOICES_CACHE.lock().unwrap() = None;
+}
+
+/// One entry of a game's Compatibility menu: an installed tool or one of
+/// Valve's Proton releases that can still be downloaded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProtonChoice {
+    /// Steam app id for Valve releases (installed or not); `None` for tools
+    /// installed from `compatibilitytools.d`.
+    pub app_id: Option<AppId>,
+    /// Internal name (`proton_11`, `GE-Proton10-34`).
+    pub name: String,
+    /// Name to show (`Proton 11.0`).
+    pub display: String,
+    pub installed: bool,
+}
+
+/// Every Proton build the Compatibility menu can offer: Valve's releases
+/// (installed or not) and the tools installed on this PC. Newest first.
+pub fn proton_choices() -> Vec<ProtonChoice> {
+    // Called every frame while a game's menu is open: don't read every
+    // appmanifest each time.
+    let mut cache = PROTON_CHOICES_CACHE.lock().unwrap();
+    if let Some((at, choices)) = cache.as_ref() {
+        if at.elapsed() < Duration::from_secs(5) {
+            return choices.clone();
+        }
+    }
+    let tools = local::find_steam_root().map(|r| local::compat::compat_tools(&r)).unwrap_or_default();
+    let mut out = Vec::with_capacity(local::compat::VALVE_PROTON.len() + tools.len());
+    for &(app_id, display) in local::compat::VALVE_PROTON {
+        let tool = tools.iter().find(|t| t.app_id == Some(app_id) || t.display.eq_ignore_ascii_case(display));
+        out.push(ProtonChoice {
+            app_id: Some(app_id),
+            name: tool.map(|t| t.name.clone()).unwrap_or_else(|| local::compat::valve_internal_name(display).unwrap_or_default()),
+            display: tool.map(|t| t.display.clone()).unwrap_or_else(|| display.to_string()),
+            installed: tool.is_some(),
+        });
+    }
+    for tool in tools {
+        if out.iter().any(|c| c.name.eq_ignore_ascii_case(&tool.name) || (c.app_id.is_some() && c.app_id == tool.app_id)) {
+            continue;
+        }
+        out.push(ProtonChoice { app_id: tool.app_id, name: tool.name, display: tool.display, installed: true });
+    }
+    *cache = Some((Instant::now(), out.clone()));
+    out
 }
 
 /// Linux: the Windows user folder in the Proton prefix of a game that runs
@@ -2805,7 +2902,7 @@ mod linux {
     }
 
     /// A Windows program (by extension, or a PE file's "MZ")?
-    fn is_windows_program(exe: &Path) -> bool {
+    pub(super) fn is_windows_program(exe: &Path) -> bool {
         let ext = exe.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if matches!(ext.as_str(), "exe" | "bat" | "cmd" | "msi" | "com") {
             return true;
@@ -2819,7 +2916,7 @@ mod linux {
     /// (`<steam_root>/steamapps/compatdata/<steam_app_id>`) unless Aurora
     /// already created its own legacy FNV-1a prefix and Steam's does not exist.
     pub fn resolve_non_steam_compat(exe: &Path, steam_root: &Path, aurora_data_dir: &Path, steam_app_id: Option<u32>) -> (u32, PathBuf) {
-        let fnv_id = exe.to_string_lossy().bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193)) | 0x8000_0000;
+        let fnv_id = super::non_steam_fnv(exe);
         let aurora_dir = aurora_data_dir.join("compatdata").join(fnv_id.to_string());
         if let Some(sid) = steam_app_id.filter(|&id| id != 0) {
             let steam_dir = steam_root.join("steamapps").join("compatdata").join(sid.to_string());
@@ -2831,17 +2928,31 @@ mod linux {
     }
 
     /// The command for a non-Steam game (see `super::spawn_non_steam`).
-    pub fn non_steam(exe: &Path, args: &[String], steam_app_id: Option<u32>) -> Result<Command, String> {
+    pub fn non_steam(exe: &Path, args: &[String], steam_app_id: Option<u32>, overlay: Option<(u16, &str)>) -> Result<Command, String> {
         use std::os::unix::process::CommandExt;
         let mut cmd = if is_windows_program(exe) {
             let root = local::find_steam_root().ok_or("Windows games need a Steam install for Proton")?;
             let aurora_data = directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust").ok_or("no data folder")?.data_dir().to_path_buf();
             let resolved_id = steam_app_id.filter(|&id| id != 0).or_else(|| local::shortcuts::app_id_for_exe(&root, None, exe));
             let (id, data) = resolve_non_steam_compat(exe, &root, &aurora_data, resolved_id);
-            let tool = super::proton_override()
-                .and_then(|name| compat::compat_tools(&root).into_iter().find(|t| t.name.eq_ignore_ascii_case(&name)))
-                .or_else(|| compat::tool_for(&root, id))
-                .ok_or("No Proton is installed. Install one in Steam (Library → Tools → Proton).")?;
+            // The player's choice for this shortcut, like a game's Manage › Compatibility.
+            let key = super::non_steam_id_for(exe, steam_app_id);
+            let choice = super::app_proton(key);
+            let tools = compat::compat_tools(&root);
+            let own = choice
+                .as_deref()
+                .filter(|c| *c != super::NATIVE && *c != super::DEFAULT_PROTON)
+                .and_then(|name| tools.iter().find(|t| t.name.eq_ignore_ascii_case(name)).cloned());
+            let tool = if let Some(tool) = own {
+                tool
+            } else if matches!(choice.as_deref(), Some(super::NATIVE) | Some(super::DEFAULT_PROTON)) {
+                compat::tool_for(&root, id).ok_or("No Proton is installed. Install one in Steam (Library → Tools → Proton).")?
+            } else {
+                super::proton_override()
+                    .and_then(|name| tools.iter().find(|t| t.name.eq_ignore_ascii_case(&name)).cloned())
+                    .or_else(|| compat::tool_for(&root, id))
+                    .ok_or("No Proton is installed. Install one in Steam (Library → Tools → Proton).")?
+            };
             std::fs::create_dir_all(&data).map_err(|e| format!("couldn't create the Proton prefix: {e}"))?;
             tracing::info!("launching non-Steam game {} with {}", exe.display(), tool.display);
             let mut c = proton_base(&tool, &root);
@@ -2859,6 +2970,20 @@ mod linux {
             c.args(args);
             c
         };
+        // The in-game overlay's Vulkan layer, like a Steam game gets.
+        if let Some((port, token)) = overlay {
+            if let Some(lib) = super::vk_overlay_lib() {
+                if let Some(manifest_dir) = super::write_vk_layer_manifest(&lib) {
+                    super::apply_vk_overlay_env_with(&mut cmd, port, token, &lib, &manifest_dir);
+                } else {
+                    tracing::warn!("non-Steam overlay: could not write the Vulkan layer manifest");
+                }
+            } else {
+                tracing::warn!("non-Steam overlay: libVkLayer_aurora_overlay.so not found beside aurora");
+            }
+        } else {
+            cmd.env("DISABLE_AURORA_OVERLAY", "1");
+        }
         cmd.process_group(0);
         Ok(cmd)
     }
@@ -3765,6 +3890,11 @@ mod tests {
     fn launch_options_like_steam() {
         // No %command%: all game arguments, as before.
         assert_eq!(UserOptions::parse("-novid -fullscreen"), UserOptions { args: words(&["-novid", "-fullscreen"]), ..Default::default() });
+        // Except a leading VAR=value, which is unambiguous.
+        let o = UserOptions::parse("DISABLE_LSFGVK=1 -force-vulkan");
+        assert_eq!(o.env, vec![("DISABLE_LSFGVK".into(), "1".into())]);
+        assert_eq!(o.args, words(&["-force-vulkan"]));
+        assert_eq!(o.wrapper, Vec::<String>::new());
         assert_eq!(UserOptions::parse(""), UserOptions::default());
         let o = UserOptions::parse(r#"MANGOHUD=1 WINEDLLOVERRIDES="dinput8=n,b" gamemoderun mangohud %command% -dx11 'a b'"#);
         assert_eq!(o.env, vec![("MANGOHUD".into(), "1".into()), ("WINEDLLOVERRIDES".into(), "dinput8=n,b".into())]);
