@@ -1,9 +1,9 @@
 [meta]
-id = "serein-glass"
-name = "Serein Glass"
+id = "aurora-glass"
+name = "Aurora Glass"
 version = "1.3.0"
-author = "Aurora (inspired by Serein)"
-description = "Translucent teal glass over your desktop wallpaper, after the Serein Discord client. Enable compositor blur for the frosted backdrop."
+author = "Aurora"
+description = "Translucent teal glass over your desktop wallpaper. Enable compositor blur for the frosted backdrop."
 
 [theme]
 base = "Aurora"

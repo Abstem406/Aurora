@@ -1,5 +1,4 @@
 //! `ext-background-effect-v1` on the existing winit/eframe Wayland connection.
-//! Adapted from Serein (MIT/Apache-2.0).
 #![allow(unsafe_code)]
 
 use raw_window_handle::{WaylandDisplayHandle, WaylandWindowHandle};

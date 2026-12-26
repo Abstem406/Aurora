@@ -1,6 +1,5 @@
 //! Native window background blur, requested from the compositor.
 //!
-//! Adapted from Serein (https://github.com/ViceVerse-cz/Serein), MIT/Apache-2.0.
 //! The app does not blur its own framebuffer: on Wayland it asks the compositor
 //! for `ext_background_effect_v1` on the window surface, on KDE/X11 it sets
 //! `_KDE_NET_WM_BLUR_BEHIND_REGION`. This is the same compositor-side effect

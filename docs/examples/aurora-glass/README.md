@@ -1,7 +1,6 @@
-# Serein Glass
+# Aurora Glass
 
-A translucent teal theme for Aurora, inspired by the [Serein](https://github.com/hmes98318/serein)
-Discord client.
+A translucent teal theme for Aurora.
 
 The theme has **no background image of its own**: Aurora's window is transparent
 and the panel tints sit over **your desktop wallpaper**. The **frosted blur**
@@ -20,7 +19,7 @@ There is no Windows blur backend: on Windows the main and Friends windows are
 an unblurred desktop through a translucent window on a platform that cannot
 blur it natively.
 
-**Serein Glass Options** has a slider for each part of the window:
+**Aurora Glass Options** has a slider for each part of the window:
 
 - **Transparency** — the global amount, applied to everything.
 - **Left panel** — the library sidebar / settings navigation.
@@ -45,4 +44,4 @@ while the rest stays tinted.
 neutral glass, or a colour that matches your wallpaper.
 
 Without compositor blur the wallpaper shows through sharply; with it you get
-the soft Serein look.
+the soft frosted glass look.

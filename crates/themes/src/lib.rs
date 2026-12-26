@@ -242,6 +242,13 @@ impl ThemeManager {
                 Ok(())
             }
             Some(theme_id) => {
+                // Aurora Glass was previously shipped under another id: follow
+                // it when only the current theme is installed.
+                let theme_id = if theme_id == "serein-glass" && !self.installed.iter().any(|t| t.manifest.meta.id == "serein-glass") {
+                    "aurora-glass"
+                } else {
+                    theme_id
+                };
                 self.resolve_active(theme_id)?;
                 self.active_id = Some(theme_id.to_string());
                 Ok(())
@@ -1271,10 +1278,10 @@ fn paint_background(w, h, time, theme) {
         // 1. Bundled themes sync, scan, and activate cleanly through symlinked ancestor.
         let mut mgr = ThemeManager::new(themes_dir.clone(), data_dir.clone());
         let report = mgr.sync_bundled_themes().expect("sync bundled themes via symlinked home");
-        assert_eq!(report.installed, vec!["adwaita", "steam-replica", "metro", "square"]);
+        assert_eq!(report.installed, vec!["adwaita", "steam-replica", "metro", "square", "aurora-glass"]);
         mgr.scan();
         assert!(mgr.broken.is_empty(), "expected no broken themes, got: {:?}", mgr.broken);
-        assert_eq!(mgr.installed.len(), 4);
+        assert_eq!(mgr.installed.len(), 5);
 
         mgr.activate(Some("adwaita")).expect("activate adwaita via symlinked home");
         assert!(mgr.resolved.as_ref().unwrap().custom_fonts.is_some());

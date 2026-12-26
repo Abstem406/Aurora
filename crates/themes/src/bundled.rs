@@ -147,15 +147,15 @@ pub const BUNDLED_THEMES: &[BundledTheme] = &[
         ],
     },
     BundledTheme {
-        id: "serein-glass",
+        id: "aurora-glass",
         files: &[
             BundledFile {
                 path: "README.md",
-                bytes: include_bytes!("../../../docs/examples/serein-glass/README.md"),
+                bytes: include_bytes!("../../../docs/examples/aurora-glass/README.md"),
             },
             BundledFile {
                 path: "theme.toml",
-                bytes: include_bytes!("../../../docs/examples/serein-glass/theme.toml"),
+                bytes: include_bytes!("../../../docs/examples/aurora-glass/theme.toml"),
             },
         ],
     },
@@ -246,7 +246,26 @@ pub fn missing_bundled_themes(themes_dir: &Path) -> Vec<&'static str> {
 /// upgrade, upgrading older on-disk copies while respecting explicit uninstalls,
 /// local edits at the current version, and user-installed newer versions.
 pub fn sync_bundled_themes(themes_dir: &Path, data_dir: &Path) -> Result<BundledSyncReport, Error> {
+    migrate_old_aurora_glass(themes_dir, data_dir);
     sync_bundled_list(themes_dir, data_dir, BUNDLED_THEMES)
+}
+
+/// Aurora Glass used to be installed under an older name/id. Carry the
+/// player's option values over to the new id and drop the old bundled folder
+/// (never following symlinks); the sync below installs the current files.
+fn migrate_old_aurora_glass(themes_dir: &Path, data_dir: &Path) {
+    let old_data = data_dir.join("serein-glass.json");
+    let new_data = data_dir.join("aurora-glass.json");
+    if old_data.is_file() && !new_data.exists() {
+        let _ = fs::rename(&old_data, &new_data);
+    }
+    let old_dir = themes_dir.join("serein-glass");
+    if let Ok(meta) = fs::symlink_metadata(&old_dir)
+        && meta.is_dir()
+        && !meta.file_type().is_symlink()
+    {
+        let _ = fs::remove_dir_all(&old_dir);
+    }
 }
 
 /// Re-install any missing bundled themes (clearing any prior dismissal), leaving
@@ -543,7 +562,7 @@ mod tests {
 
         let mut mgr = crate::ThemeManager::new(themes_dir.clone(), data_dir.clone());
         let report = mgr.sync_bundled_themes().unwrap();
-        assert_eq!(report.installed, vec!["adwaita", "steam-replica", "metro", "square", "serein-glass"]);
+        assert_eq!(report.installed, vec!["adwaita", "steam-replica", "metro", "square", "aurora-glass"]);
         assert!(report.updated.is_empty());
 
         mgr.scan();
@@ -584,9 +603,9 @@ mod tests {
             assert_eq!(parts.theme.radius, 0, "palette '{}' must keep radius = 0", choice.value);
         }
 
-        mgr.activate(Some("serein-glass")).unwrap();
+        mgr.activate(Some("aurora-glass")).unwrap();
         let glass = mgr.resolved.as_ref().unwrap();
-        assert_eq!(glass.meta.id, "serein-glass");
+        assert_eq!(glass.meta.id, "aurora-glass");
         assert!(glass.theme.bg.a() < 255, "the glass theme must be translucent");
 
         // The Transparency slider drives the panel alpha: 0 % solid, 100 % clear.
@@ -671,7 +690,7 @@ mod tests {
         fs::write(data_dir.join("adwaita.json"), saved_opts).unwrap();
 
         let report = sync_bundled_themes(&themes_dir, &data_dir).unwrap();
-        assert_eq!(report.installed, vec!["steam-replica", "metro", "square", "serein-glass"]);
+        assert_eq!(report.installed, vec!["steam-replica", "metro", "square", "aurora-glass"]);
         assert_eq!(report.updated, vec!["adwaita"]);
 
         let updated_manifest = ThemeManifest::parse(
@@ -698,7 +717,7 @@ mod tests {
         fs::write(custom_dir.join("theme.toml"), custom_toml).unwrap();
 
         let report = sync_bundled_themes(&themes_dir, &data_dir).unwrap();
-        assert_eq!(report.installed, vec!["adwaita", "metro", "square", "serein-glass"]);
+        assert_eq!(report.installed, vec!["adwaita", "metro", "square", "aurora-glass"]);
         assert!(report.updated.is_empty());
         assert_eq!(
             fs::read_to_string(custom_dir.join("theme.toml")).unwrap(),

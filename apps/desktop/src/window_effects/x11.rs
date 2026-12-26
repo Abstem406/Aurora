@@ -1,4 +1,4 @@
-//! KDE's X11 blur property. Adapted from Serein (MIT/Apache-2.0).
+//! KDE's X11 blur property (`_KDE_NET_WM_BLUR_BEHIND_REGION`).
 #![allow(unsafe_code)]
 
 use raw_window_handle::{XlibDisplayHandle, XlibWindowHandle};
