@@ -159,6 +159,7 @@
 "Properties…" = "Свойства…"
 "Verify game files" = "Проверить файлы игры"
 "Browse local files" = "Открыть папку с игрой"
+"Proton prefix" = "Префикс Proton"
 "Browse Proton prefix" = "Открыть префикс Proton"
 "Uninstall…" = "Удалить…"
 "Store page" = "Страница в магазине"
@@ -292,6 +293,8 @@
 "While a game you started from Aurora is running, press Shift+Tab to open the overlay: friends, quick chat and notes. It's a separate always-on-top window that never touches the game's process, so it's safe with anti-cheat. It shows over windowed and borderless games; exclusive fullscreen hides it." = "Пока запущена игра, открытая через Aurora, нажмите Shift+Tab: друзья, быстрый чат и заметки. Это отдельное окно поверх всех, оно не вмешивается в процесс игры и безопасно для античитов. Работает в оконном и полноэкранном режиме без рамки; в эксклюзивном полноэкранном режиме не видно."
 "Close to tray" = "Сворачивать в трей при закрытии"
 "Keep Aurora running in the system tray when you close the window." = "Оставлять Aurora в трее после закрытия окна."
+"Use the system title bar" = "Использовать системный заголовок окна"
+"Show your system's title bar and window borders instead of Aurora's own." = "Показывать заголовок и рамку окна вашей системы вместо собственных Aurora."
 "Start with the friends list open" = "Открывать список друзей при запуске"
 
 # --- Store ---
@@ -365,6 +368,7 @@
 
 # --- Downloads ---
 "Up next ({n})" = "В очереди ({n})"
+"Download all" = "Скачать всё"
 "Everything is up to date" = "Всё обновлено"
 "Updates show up here when a game needs one." = "Здесь появятся игры, которым нужно обновление."
 "Downloading" = "Загружается"
@@ -601,6 +605,7 @@
 "Don't show this game as “now playing” in your status while you play." = "Не показывать эту игру в статусе «сейчас играет»."
 "Capsule" = "Обложка"
 "Shown in the library grid and collections. Best at 600 × 900." = "Показывается в сетке библиотеки. Лучше всего 600 × 900."
+"Shown in Big Picture. Best at 600 × 900." = "Показывается в режиме Big Picture. Лучше всего 600 × 900."
 "Background" = "Фон"
 "Shown at the top of the game's page. Best at 3840 × 1240." = "Показывается вверху страницы игры. Лучше всего 3840 × 1240."
 "Logo" = "Логотип"
@@ -1172,6 +1177,7 @@
 "Invite to play {game}" = "Пригласить в {game}"
 "Play state" = "Состояние"
 "Never played" = "Не запускались"
+"No recorded activity" = "Нет записей об активности"
 "Tools" = "Инструменты"
 "Genre" = "Жанр"
 "Steam Deck" = "Steam Deck"
@@ -2939,3 +2945,27 @@
 "Previous event log:" = "Журнал предыдущего сеанса:"
 "Current event log:" = "Текущий журнал:"
 "Attach the previous log file if you ask for help." = "Приложите предыдущий журнал, если попросите о помощи."
+
+"Sidebar grouping" = "Группировка боковой панели"
+"How games are grouped in the library sidebar. Theme default follows the active theme." = "Как игры группируются на боковой панели. По умолчанию используется настройка активной темы."
+"Theme default" = "По умолчанию темы"
+"Alphabetical (flat)" = "По алфавиту (единый список)"
+
+# AI content filter
+"AI-generated content" = "Контент, созданный ИИ"
+"Choose whether the store shows games that use generative AI. Hidden games don't appear in lists, and opening one asks first." = "Выберите, показывать ли в магазине игры, использующие генеративный ИИ. Скрытые игры не появляются в списках, а при открытии такой игры сначала будет запрос."
+"Games with an AI disclosure on their store page" = "Игры с заявлением об ИИ на странице магазина"
+"Games flagged by AI Check for undisclosed AI" = "Игры, отмеченные AI Check за незаявленный ИИ"
+"About AI Check" = "Об AI Check"
+"Downloading the AI Check list…" = "Загрузка списка AI Check…"
+"Couldn't download the AI Check list. Trying again in an hour." = "Не удалось загрузить список AI Check. Повторная попытка через час."
+"The AI Check list downloads in the background." = "Список AI Check загружается в фоне."
+"{n} games flagged · update failed, trying again in an hour" = "Отмечено игр: {n} · ошибка обновления, повтор через час"
+"{n} games flagged · list updated today" = "Отмечено игр: {n} · список обновлён сегодня"
+"{n} games flagged · list updated {days} day(s) ago" = "Отмечено игр: {n} · список обновлён дней назад: {days}"
+"Developer's AI disclosure: {notes}" = "Заявление разработчика об ИИ: {notes}"
+"AI Check flags this game for AI content its store page doesn't disclose." = "AI Check отмечает эту игру за контент ИИ, не указанный на её странице магазина."
+"This game's store page discloses generative AI, which you chose to hide." = "На странице этой игры в магазине заявлено использование генеративного ИИ, которое вы скрыли."
+"Hidden by your store preferences" = "Скрыто настройками магазина"
+"{n} results hidden by your store preferences." = "Результатов, скрытых настройками магазина: {n}."
+"Page {page}" = "Страница {page}"

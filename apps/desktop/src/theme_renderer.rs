@@ -24,12 +24,16 @@ pub fn paint_background_texture(
     fit: BackgroundFit,
     opacity: f32,
     tint: Option<Color32>,
+    round: CornerRadius,
 ) {
     let opacity = opacity.clamp(0.0, 1.0);
     if opacity <= 0.001 && tint.is_none() {
         return;
     }
     let painter = ui.painter_at(rect);
+    let image = |rect: Rect, uv: Rect, round: CornerRadius, tint: Color32| {
+        painter.add(egui::epaint::RectShape::filled(rect, round, tint).with_texture(tex.id(), uv));
+    };
     let img_tint = Color32::from_white_alpha((opacity * 255.0).round() as u8);
     let tex_size = tex.size_vec2();
     if opacity > 0.001 && tex_size.x > 0.0 && tex_size.y > 0.0 && rect.width() > 0.0 && rect.height() > 0.0 {
@@ -46,30 +50,32 @@ pub fn paint_background_texture(
                     let pad = (1.0 - h) * 0.5;
                     Rect::from_min_max(pos2(0.0, pad), pos2(1.0, 1.0 - pad))
                 };
-                painter.image(tex.id(), rect, uv, img_tint);
+                image(rect, uv, round, img_tint);
             }
             BackgroundFit::Contain => {
                 let scale = (rect.width() / tex_size.x).min(rect.height() / tex_size.y);
                 let dst = Rect::from_center_size(rect.center(), tex_size * scale);
                 let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                painter.image(tex.id(), dst, uv, img_tint);
+                // Letterboxed clear of the corners: nothing to round.
+                let clear = (rect.size() - dst.size()).max_elem() * 0.5 >= round.nw.max(round.ne).max(round.sw).max(round.se) as f32;
+                image(dst, uv, if clear { CornerRadius::ZERO } else { round }, img_tint);
             }
             BackgroundFit::Tile => {
                 let step_x = tex_size.x.max(16.0);
                 let step_y = tex_size.y.max(16.0);
                 let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(rect.width() / step_x, rect.height() / step_y));
-                painter.image(tex.id(), rect, uv, img_tint);
+                image(rect, uv, round, img_tint);
             }
         }
     }
     if let Some(tint) = tint {
-        painter.rect_filled(rect, CornerRadius::ZERO, tint);
+        painter.rect_filled(rect, round, tint);
     }
 }
 
 /// Paint a linear gradient fill across `rect`.
-pub fn paint_gradient(painter: &egui::Painter, rect: Rect, grad: &GradientSpec, t: &Theme) {
-    painter.add(egui::Shape::mesh(gradient_mesh(rect, grad, t)));
+pub fn paint_gradient(painter: &egui::Painter, rect: Rect, grad: &GradientSpec, t: &Theme, round: CornerRadius) {
+    w::gradient_rounded(painter, rect, grad.from.resolve(t), grad.to.resolve(t), grad.direction == Direction::Horizontal, round);
 }
 
 fn gradient_mesh(rect: Rect, grad: &GradientSpec, t: &Theme) -> egui::Mesh {
@@ -93,8 +99,9 @@ fn gradient_mesh(rect: Rect, grad: &GradientSpec, t: &Theme) -> egui::Mesh {
     mesh
 }
 
-/// Paint per-edge borders (`border_top`, `border_bottom`, `border_left`, `border_right`).
-pub fn paint_edge_borders(painter: &egui::Painter, rect: Rect, style: &NodeStyle, t: &Theme) {
+/// Paint per-edge borders (`border_top`, `border_bottom`, `border_left`, `border_right`),
+/// each stopping short of the corners rounded by `round`.
+pub fn paint_edge_borders(painter: &egui::Painter, rect: Rect, style: &NodeStyle, t: &Theme, round: CornerRadius) {
     let draw = |edge: Option<BorderEdge>, p1: egui::Pos2, p2: egui::Pos2| {
         if let Some(e) = edge {
             if e.width > 0.0 {
@@ -104,23 +111,23 @@ pub fn paint_edge_borders(painter: &egui::Painter, rect: Rect, style: &NodeStyle
     };
     draw(
         style.border_top,
-        pos2(rect.left(), rect.top() + style.border_top.map(|e| e.width * 0.5).unwrap_or(0.0)),
-        pos2(rect.right(), rect.top() + style.border_top.map(|e| e.width * 0.5).unwrap_or(0.0)),
+        pos2(rect.left() + round.nw as f32, rect.top() + style.border_top.map(|e| e.width * 0.5).unwrap_or(0.0)),
+        pos2(rect.right() - round.ne as f32, rect.top() + style.border_top.map(|e| e.width * 0.5).unwrap_or(0.0)),
     );
     draw(
         style.border_bottom,
-        pos2(rect.left(), rect.bottom() - style.border_bottom.map(|e| e.width * 0.5).unwrap_or(0.0)),
-        pos2(rect.right(), rect.bottom() - style.border_bottom.map(|e| e.width * 0.5).unwrap_or(0.0)),
+        pos2(rect.left() + round.sw as f32, rect.bottom() - style.border_bottom.map(|e| e.width * 0.5).unwrap_or(0.0)),
+        pos2(rect.right() - round.se as f32, rect.bottom() - style.border_bottom.map(|e| e.width * 0.5).unwrap_or(0.0)),
     );
     draw(
         style.border_left,
-        pos2(rect.left() + style.border_left.map(|e| e.width * 0.5).unwrap_or(0.0), rect.top()),
-        pos2(rect.left() + style.border_left.map(|e| e.width * 0.5).unwrap_or(0.0), rect.bottom()),
+        pos2(rect.left() + style.border_left.map(|e| e.width * 0.5).unwrap_or(0.0), rect.top() + round.nw as f32),
+        pos2(rect.left() + style.border_left.map(|e| e.width * 0.5).unwrap_or(0.0), rect.bottom() - round.sw as f32),
     );
     draw(
         style.border_right,
-        pos2(rect.right() - style.border_right.map(|e| e.width * 0.5).unwrap_or(0.0), rect.top()),
-        pos2(rect.right() - style.border_right.map(|e| e.width * 0.5).unwrap_or(0.0), rect.bottom()),
+        pos2(rect.right() - style.border_right.map(|e| e.width * 0.5).unwrap_or(0.0), rect.top() + round.ne as f32),
+        pos2(rect.right() - style.border_right.map(|e| e.width * 0.5).unwrap_or(0.0), rect.bottom() - round.se as f32),
     );
 }
 
@@ -362,12 +369,13 @@ fn render_shell_node(rctx: &mut ShellRenderCtx<'_, '_, '_>, ui: &mut Ui, node: &
             };
             let fill = style.bg.map(|c| c.resolve(&t)).unwrap_or(default_fill);
             let padding = style.padding.map(|e| e.to_egui_margin()).unwrap_or(Margin::ZERO);
-            let frame = egui::Frame::new().fill(fill).inner_margin(Margin::ZERO);
+            let round = crate::chrome::panel_rounding(ui, *side);
+            let frame = egui::Frame::new().fill(fill).corner_radius(round).inner_margin(Margin::ZERO);
 
             let render_body = |rctx: &mut ShellRenderCtx<'_, '_, '_>, ui: &mut Ui, is_center: bool| {
                 let full_rect = ui.max_rect();
                 if let Some(grad) = &style.bg_gradient {
-                    paint_gradient(ui.painter(), full_rect, grad, &t);
+                    paint_gradient(ui.painter(), full_rect, grad, &t, round);
                 }
                 if is_center {
                     if let Some(tex) = rctx.bg_tex {
@@ -378,6 +386,7 @@ fn render_shell_node(rctx: &mut ShellRenderCtx<'_, '_, '_>, ui: &mut Ui, node: &
                             rctx.resolved.background_fit,
                             rctx.resolved.background_opacity,
                             rctx.resolved.background_tint,
+                            round,
                         );
                     }
                     if let Some(f) = rctx.paint_bg.as_deref_mut() {
@@ -401,7 +410,7 @@ fn render_shell_node(rctx: &mut ShellRenderCtx<'_, '_, '_>, ui: &mut Ui, node: &
                         render_shell_node(rctx, ui, child);
                     }
                 });
-                paint_edge_borders(ui.painter(), full_rect, style, &t);
+                paint_edge_borders(ui.painter(), full_rect, style, &t, round);
             };
 
             match side {
@@ -511,6 +520,9 @@ fn render_shell_node(rctx: &mut ShellRenderCtx<'_, '_, '_>, ui: &mut Ui, node: &
             let font = font_for(style.font_weight, style.font_size.unwrap_or(13.0));
             ui.label(egui::RichText::new(text).font(font).color(color));
         }
+
+        // The system's title bar has its own close, minimize and maximize.
+        Node::Button { action, .. } if action.starts_with("window:") && crate::chrome::system_frame(ui.ctx()) => {}
 
         Node::Button { label, icon, action, style } => {
             let resp = render_styled_button(ui, &t, label, icon.as_deref(), style);
@@ -692,10 +704,11 @@ fn render_shell_node(rctx: &mut ShellRenderCtx<'_, '_, '_>, ui: &mut Ui, node: &
         Node::FriendsDrawer { width, style } => {
             if rctx.app.prefs.friends_open && rctx.app.prefs.page != "community" {
                 let fill = style.bg.map(|c| c.resolve(&t)).unwrap_or(t.chrome);
+                let round = crate::chrome::panel_rounding(ui, PanelSide::Right);
                 egui::Panel::right("friends")
                     .exact_size((*width).clamp(200.0, 420.0))
                     .resizable(false)
-                    .frame(egui::Frame::new().fill(fill).inner_margin(Margin { left: 14, right: 10, top: 16, bottom: 8 }))
+                    .frame(egui::Frame::new().fill(fill).corner_radius(round).inner_margin(Margin { left: 14, right: 10, top: 16, bottom: 8 }))
                     .show(ui, |ui| crate::shell::friends_drawer(rctx.app, ui, &t, rctx.actions));
             }
         }
@@ -921,13 +934,20 @@ fn render_account_node(
         None
     };
 
-    let mut total_w = pad.left + pad.right;
+    let adwaita = t.widget_style == ui::WidgetStyle::Adwaita;
+    // Shown alone, the avatar gets the same inset on every side.
+    let avatar_only = show_avatar && name_g.is_none() && wallet_g.is_none() && !show_caret;
+    let inset = pad.top.min(pad.bottom).min(pad.left).min(pad.right);
+    let stripe = if adwaita { 0.0 } else { 2.0 };
+    let pad_left = if avatar_only { inset } else { pad.left };
+
+    let mut total_w = if avatar_only { 2.0 * inset + stripe } else { pad.left + pad.right };
     if show_avatar {
         total_w += avatar_size;
     }
     if let Some(g) = &name_g {
         if show_avatar {
-            total_w += 6.0;
+            total_w += AVATAR_GAP;
         }
         total_w += g.size().x;
     }
@@ -943,19 +963,26 @@ fn render_account_node(
     let bg = style.bg.map(|c| c.resolve(&t)).unwrap_or(t.raised);
     let hbg = style.hover_bg.map(|c| c.resolve(&t)).unwrap_or(t.surface_hover);
     let radius = style.radius.map(CornerRadius::same).unwrap_or_else(|| t.corner_small());
-    ui.painter().rect_filled(rect, radius, w::mix(bg, hbg, hover));
+    let avatar_radius = CornerRadius::same(avatar_radius.unwrap_or_else(|| if adwaita { (avatar_size * 0.5) as u8 } else { 0 }).min((avatar_size * 0.5) as u8));
+    if avatar_only {
+        // A chip around the picture would look like a halo at rest: hover only.
+        if hover > 0.0 {
+            let (chip, radius) = avatar_chip(rect, avatar_size, inset, avatar_radius);
+            ui.painter().rect_filled(chip, radius, hbg.gamma_multiply(hover));
+        }
+    } else {
+        ui.painter().rect_filled(rect, radius, w::mix(bg, hbg, hover));
+    }
 
-    let mut x = rect.left() + pad.left;
+    let mut x = rect.left() + pad_left;
     if show_avatar {
         let av_rect = Rect::from_min_size(pos2(x, rect.center().y - avatar_size * 0.5), vec2(avatar_size, avatar_size));
-        let adwaita = t.widget_style == ui::WidgetStyle::Adwaita;
-        let avatar_radius = CornerRadius::same(avatar_radius.unwrap_or_else(|| if adwaita { (avatar_size * 0.5) as u8 } else { 0 }).min((avatar_size * 0.5) as u8));
         paint_account_avatar(ui, &t, av_rect, &art::avatar(me.avatar_hash.as_deref()), avatar_radius);
         // Steam-style 2px vertical status stripe along the right edge of the avatar.
         if !adwaita {
-            ui.painter().rect_filled(Rect::from_min_size(pos2(av_rect.right(), av_rect.top()), vec2(2.0, avatar_size)), CornerRadius::ZERO, color);
+            ui.painter().rect_filled(Rect::from_min_size(pos2(av_rect.right(), av_rect.top()), vec2(stripe, avatar_size)), CornerRadius::ZERO, color);
         }
-        x += avatar_size + 8.0;
+        x += avatar_size + AVATAR_GAP;
     }
     if let Some(g) = name_g {
         let gw = g.size().x;
@@ -978,6 +1005,17 @@ fn render_account_node(
     } else {
         crate::shell::account_menu_popup(rctx.app, &resp, &t, &me, rctx.actions);
     }
+}
+
+/// Space between the account avatar and what follows it.
+const AVATAR_GAP: f32 = 8.0;
+
+/// The hover chip around an avatar shown alone: `inset` wider on every side,
+/// with corners that follow the avatar's.
+fn avatar_chip(rect: Rect, avatar_size: f32, inset: f32, avatar_radius: CornerRadius) -> (Rect, CornerRadius) {
+    let chip = Rect::from_center_size(rect.center(), vec2(rect.width(), avatar_size + 2.0 * inset));
+    let radius = if avatar_radius == CornerRadius::ZERO { avatar_radius } else { avatar_radius + CornerRadius::same(inset as u8) };
+    (chip, radius)
 }
 
 fn paint_account_avatar(ui: &mut Ui, t: &Theme, rect: Rect, url: &str, radius: CornerRadius) {
@@ -1309,7 +1347,7 @@ fn render_row_generic(
     if let (Some(grad), Some(index)) = (&style.bg_gradient, gradient) {
         ui.painter().set(index, egui::Shape::mesh(gradient_mesh(resp.response.rect, grad, t)));
     }
-    paint_edge_borders(ui.painter(), resp.response.rect, style, t);
+    paint_edge_borders(ui.painter(), resp.response.rect, style, t, CornerRadius::ZERO);
 }
 
 /// Measure each group once per frame: callbacks can dispatch actions, so do not
@@ -1378,7 +1416,7 @@ fn render_col_generic(
     if let (Some(grad), Some(index)) = (&style.bg_gradient, gradient) {
         ui.painter().set(index, egui::Shape::mesh(gradient_mesh(resp.response.rect, grad, t)));
     }
-    paint_edge_borders(ui.painter(), resp.response.rect, style, t);
+    paint_edge_borders(ui.painter(), resp.response.rect, style, t, CornerRadius::ZERO);
 }
 
 fn render_box_generic(
@@ -1403,7 +1441,7 @@ fn render_box_generic(
     if let (Some(grad), Some(idx)) = (&style.bg_gradient, bg_idx) {
         ui.painter().set(idx, egui::Shape::mesh(gradient_mesh(rect, grad, t)));
     }
-    paint_edge_borders(ui.painter(), rect, style, t);
+    paint_edge_borders(ui.painter(), rect, style, t, CornerRadius::ZERO);
 }
 
 fn render_scroll_generic(
@@ -1501,12 +1539,13 @@ fn render_lib_node(lctx: &mut LibRenderCtx<'_, '_>, ui: &mut Ui, node: &Node) {
             };
             let fill = style.bg.map(|c| c.resolve(&t)).unwrap_or(default_fill);
             let padding = style.padding.map(|e| e.to_egui_margin()).unwrap_or(Margin::ZERO);
-            let frame = egui::Frame::new().fill(fill).inner_margin(Margin::ZERO);
+            let round = crate::chrome::panel_rounding(ui, *side);
+            let frame = egui::Frame::new().fill(fill).corner_radius(round).inner_margin(Margin::ZERO);
 
             let render_body = |lctx: &mut LibRenderCtx<'_, '_>, ui: &mut Ui| {
                 let full_rect = ui.max_rect();
                 if let Some(grad) = &style.bg_gradient {
-                    paint_gradient(ui.painter(), full_rect, grad, &t);
+                    paint_gradient(ui.painter(), full_rect, grad, &t, round);
                 }
                 egui::Frame::new().inner_margin(padding).show(ui, |ui| {
                     if let Some(gap) = style.gap {
@@ -1516,7 +1555,7 @@ fn render_lib_node(lctx: &mut LibRenderCtx<'_, '_>, ui: &mut Ui, node: &Node) {
                         render_lib_node(lctx, ui, child);
                     }
                 });
-                paint_edge_borders(ui.painter(), full_rect, style, &t);
+                paint_edge_borders(ui.painter(), full_rect, style, &t, round);
             };
 
             match side {
@@ -1763,6 +1802,16 @@ mod tests {
         assert!(clicked, "the avatar image must not consume the enclosing profile action");
     }
 
+    #[test]
+    fn avatar_chip_has_an_even_gap_and_concentric_corners() {
+        // The Adwaita layout: a 28px avatar in a 32px high button.
+        let rect = Rect::from_min_size(pos2(10.0, 6.0), vec2(32.0, 32.0));
+        let avatar = Rect::from_min_size(pos2(12.0, 8.0), vec2(28.0, 28.0));
+        assert_eq!(avatar_chip(rect, 28.0, 2.0, CornerRadius::same(6)), (avatar.expand(2.0), CornerRadius::same(8)));
+        // A square avatar keeps a square chip.
+        assert_eq!(avatar_chip(rect, 28.0, 2.0, CornerRadius::ZERO).1, CornerRadius::ZERO);
+    }
+
     fn frame(ctx: &egui::Context, events: Vec<egui::Event>, mut render: impl FnMut(&mut Ui)) -> egui::FullOutput {
         let mut output = ctx.run_ui(egui::RawInput {
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 300.0))),
@@ -1905,6 +1954,23 @@ mod tests {
         ctx.memory_mut(|m| m.request_focus(response.id));
         let out = frame(&ctx, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }], |ui| { render_styled_button(ui, &theme, "Press", None, &style); });
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.color == theme.accent && r.stroke.width > 0.0)), "focus ring missing");
+    }
+
+    #[test]
+    fn rounded_panel_gradient_stays_inside_the_corners() {
+        let ctx = egui::Context::default();
+        let grad = GradientSpec { from: ColorRef::Literal(Color32::RED), to: ColorRef::Literal(Color32::BLUE), direction: Direction::Vertical };
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 100.0));
+        let round = CornerRadius { nw: 12, ne: 12, sw: 0, se: 0 };
+        let out = frame(&ctx, vec![], |ui| paint_gradient(ui.painter(), rect, &grad, &Theme::default(), round));
+        let mesh = out.shapes.iter().find_map(|s| if let egui::Shape::Mesh(m) = &s.shape { Some(m) } else { None }).expect("gradient mesh");
+        for v in &mesh.vertices {
+            // Distance from the middle of the nearest top corner's circle.
+            let c = pos2(v.pos.x.clamp(12.0, 188.0), v.pos.y.max(12.0));
+            assert!(v.pos.distance(c) <= 12.01, "{:?} is outside the rounded corner", v.pos);
+        }
+        assert!(mesh.vertices.iter().any(|v| v.pos == rect.right_bottom() && v.color == Color32::BLUE));
+        assert!(mesh.vertices.iter().any(|v| v.pos.y == 0.0 && v.color == Color32::RED));
     }
 
     #[test]

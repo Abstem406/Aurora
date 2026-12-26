@@ -991,7 +991,7 @@ impl Library {
             .or_else(|| props::non_steam_art(key, game.steam_app_id, account, "hero"))
             .unwrap_or_default();
         let game_name = game.name.clone();
-        match client::spawn_non_steam_with_overlay(&game.exe, &game.args, game.steam_app_id, overlay.as_ref().map(|(p, t)| (*p, t.as_str()))) {
+        match client::spawn_non_steam_with_overlay(&game.exe, &game.args, game.steam_app_id, client::app_proton(key).as_deref(), overlay.as_ref().map(|(p, t)| (*p, t.as_str()))) {
             Ok(Some(mut child)) => {
                 // Record the session for the shortcut's Hours played once the
                 // game exits (tick adds it back on the UI thread).
@@ -5221,7 +5221,7 @@ impl Library {
         *build != 0 && latest != 0 && latest != *build
     }
 
-    fn launch_args_for(&self, id: AppId) -> client::LaunchArgs {
+    pub(crate) fn launch_args_for(&self, id: AppId) -> client::LaunchArgs {
         let s = self.games.get(&id);
         client::LaunchArgs::user(s.map(|x| x.args.clone()).unwrap_or_default())
             .with_controller(s.map(|x| x.controller).unwrap_or(0))
@@ -5760,7 +5760,7 @@ fn paint_collection_collage(ui: &Ui, t: &Theme, rect: Rect, games: &[AppId], rad
     for (idx, cell) in cells.into_iter().enumerate() {
         let Some(&id) = games.get(idx).or_else(|| games.first()) else { continue };
         let cell_radius = if games.len() == 1 { radius } else { CornerRadius::ZERO };
-        w::paint_cover_first(ui, cell, &[&props::capsule(id), &art::header(id)], cell_radius);
+        w::paint_capsule_first(ui, cell, &[&props::capsule(id), &art::header(id)], cell_radius);
     }
 }
 
@@ -5888,7 +5888,7 @@ fn themed_game_tile(
     let img = rect.expand(hover * 2.5);
     // Subtle resting drop shadow + deeper hover shadow, like Steam's capsules.
     ui.painter().rect_filled(img.translate(vec2(0.0, 3.0 + 4.0 * hover)), r, Color32::from_black_alpha((55.0 + 60.0 * hover) as u8));
-    if !w::paint_cover_first_sized(ui, img, size, &[url, fallback_url], r) {
+    if !w::paint_capsule_first_sized(ui, img, size, &[url, fallback_url], r) {
         w::placeholder(ui, t, img, title, r);
     }
     if !installed {

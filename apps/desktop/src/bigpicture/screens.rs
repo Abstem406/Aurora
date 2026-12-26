@@ -40,6 +40,7 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
         Page::Tab(Tab::Downloads) => downloads(bp, ui, f, top),
         Page::Tab(Tab::Friends) => friends(bp, ui, f, top),
         Page::Game(id) => game(bp, ui, f, top, id),
+        Page::NonSteam(i) => non_steam_game(bp, ui, f, top, i),
         Page::GameManage(id) => super::manage::page(bp, ui, f, top, id),
         Page::Controller(id) => controller_page(bp, ui, f, top, id),
         Page::Notifications => notifications(bp, ui, f, top),
@@ -647,6 +648,7 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame) {
             let inst_last = e.installed.and_then(|g| g.last_played).unwrap_or(0);
             super::LibraryEntry {
                 id: e.app_id,
+                non_steam: None,
                 name: e.name.to_string(),
                 installed: e.installed.is_some(),
                 runs,
@@ -666,6 +668,7 @@ fn ensure_library_cache(bp: &mut BigPicture, f: &mut Frame) {
         }
         all_games.push(super::LibraryEntry {
             id: key,
+            non_steam: Some(index),
             name,
             installed: true,
             runs: true,
@@ -958,10 +961,7 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
         }
         if hit.activated && bp.launch_suspended.is_none() {
             if let Some(index) = custom {
-                let started = with_library(f.app, f.actions, |lib, cx| lib.play_custom(cx, *index)).unwrap_or(false);
-                if started {
-                    bp.suspend_for_launch(ui.ctx(), true, f.now);
-                }
+                bp.open(Page::NonSteam(*index), f.now);
             } else {
                 bp.open(Page::Game(*id), f.now);
             }
@@ -973,6 +973,32 @@ fn library_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32
 }
 
 // ---------- Game page ----------
+
+fn non_steam_game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, i: usize) -> f32 {
+    let s = f.s;
+    let account = (f.app.state.steam_id & 0xFFFF_FFFF) as u32;
+    let Some((key, name, capsule)) = with_library(f.app, f.actions, |lib, _| lib.custom_summary(account).into_iter().find(|(idx, ..)| *idx == i).map(|(_, key, name, _, capsule)| (key, name, capsule))).flatten() else {
+        empty(bp, ui, f, top, icons::WARNING, t!("Game is not installed"), "", None);
+        return 380.0 * s;
+    };
+    let left = f.view.left() + f.pad;
+    let p = ui.painter().clone();
+    p.text(pos2(left, top + 70.0 * s), Align2::LEFT_TOP, icons::CONTROLLER, w::font(72.0 * s), f.t.text_dim);
+    let title = paint::wrapped(&p, pos2(left, top + 170.0 * s), &name, w::font_bold(58.0 * s), f.t.text, f.view.width() - 2.0 * f.pad, 2);
+    p.text(pos2(left, title.bottom() + 8.0 * s), Align2::LEFT_TOP, t!("Non-Steam game"), w::font(21.0 * s), f.t.text_dim);
+    let play = Id::unique(("bp-non-steam-play", i));
+    bp.preferred = Some(play);
+    let y = title.bottom() + 70.0 * s;
+    let (r, hit) = button(bp, ui, f, play, pos2(left, y), 260.0 * s, Some(icons::PLAY), t!("Play"), Kind::Play, None);
+    if hit.activated && bp.launch_suspended.is_none() {
+        let started = with_library(f.app, f.actions, |lib, cx| lib.play_custom(cx, i)).unwrap_or(false);
+        if started {
+            bp.suspend_for_launch(ui.ctx(), true, f.now);
+        }
+    }
+    let _ = (key, capsule);
+    r.bottom() - top + 40.0 * s
+}
 
 fn game(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     let s = f.s;

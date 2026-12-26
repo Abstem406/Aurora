@@ -105,10 +105,11 @@ impl Extension for Community {
         }
 
         let mut actions = Vec::new();
+        let round = crate::chrome::panel_rounding(ui, themes::PanelSide::Left);
         egui::Panel::left("community-friends")
             .exact_size(300.0)
             .resizable(false)
-            .frame(egui::Frame::new().fill(t.glass(t.chrome, t.glass_left)).inner_margin(Margin { left: 16, right: 10, top: 18, bottom: 10 }))
+            .frame(egui::Frame::new().fill(t.glass(t.chrome, t.glass_left)).corner_radius(round).inner_margin(Margin { left: 16, right: 10, top: 18, bottom: 10 }))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;

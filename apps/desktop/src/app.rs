@@ -51,6 +51,9 @@ pub struct Prefs {
     /// The first-launch language question was answered.
     pub language_asked: bool,
     pub close_to_tray: bool,
+    /// The system's title bar and borders instead of our own (chrome.rs).
+    #[serde(default)]
+    pub system_title_bar: bool,
     /// Show the account picker at startup instead of signing in automatically.
     pub ask_account: bool,
     #[serde(default = "yes")]
@@ -168,6 +171,7 @@ impl Default for Prefs {
             language: None,
             language_asked: false,
             close_to_tray: true,
+            system_title_bar: false,
             ask_account: false,
             auto_updates: true,
             cloud: true,
@@ -406,6 +410,7 @@ impl SteamApp {
 
         let flags = std::sync::Arc::new(std::sync::Mutex::new(crate::builtin::settings::AppFlags {
             close_to_tray: prefs.close_to_tray,
+            system_title_bar: prefs.system_title_bar,
             ask_account: prefs.ask_account,
             auto_updates: prefs.auto_updates,
             cloud: prefs.cloud,
@@ -772,7 +777,11 @@ impl SteamApp {
                         self.navigate(page, arg);
                     }
                 }
-                Action::Toast(text) => self.toast(now, text, ""),
+                Action::Toast(text) => {
+                    // Queueing many games at once says so once.
+                    self.toasts.retain(|t| t.title != text || !t.body.is_empty());
+                    self.toast(now, text, "");
+                }
                 Action::SetTheme(t) => self.prefs.theme = t,
                 Action::SetZoom(z) => self.prefs.zoom = z.clamp(0.7, 2.0),
                 Action::SetEnabled { id, enabled } => {
@@ -1198,7 +1207,13 @@ impl SteamApp {
                 Some(g) => {
                     let now = ctx.input(|i| i.time);
                     self.launch_popup = Some(crate::launch_popup::LaunchPopup::new(id, g.name.clone(), now));
-                    self.client.send(Command::Launch { app_id: id, install_dir: g.install_dir.clone(), args: client::LaunchArgs::default() });
+                    // Shortcuts use these links: same launch options as the Play button.
+                    let env = Env {
+                        state: &self.state, local: &self.local, theme: &self.prefs.theme,
+                        zoom: self.prefs.zoom, client: &self.client, actions,
+                    };
+                    let args = self.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, _| lib.launch_args_for(id)).unwrap_or_default();
+                    self.client.send(Command::Launch { app_id: id, install_dir: g.install_dir.clone(), args });
                 }
                 None => actions.push(nav("library", Some(format!("install:{id}")))),
             },
@@ -1504,6 +1519,8 @@ impl eframe::App for SteamApp {
         {
             let f = *self.flags.lock().unwrap();
             self.prefs.close_to_tray = f.close_to_tray;
+            self.prefs.system_title_bar = f.system_title_bar;
+            crate::chrome::set_system_frame(&ctx, f.system_title_bar);
             self.prefs.ask_account = f.ask_account;
             if self.prefs.auto_updates != f.auto_updates {
                 self.client.send(Command::SetAutoDownloads(f.auto_updates));

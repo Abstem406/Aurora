@@ -9,7 +9,7 @@ use egui::{Align, Align2, Color32, Layout, Pos2, Rect, Sense, Stroke, Ui, pos2, 
 use extensions::Ctx;
 use i18n::t;
 use model::{AppId, SteamId};
-use store::query::{QueryItem, Sort};
+use store::query::{Filters, QueryItem, Sort};
 use ui::{Theme, icons, widgets as w};
 
 /// Popular tags offered as quick filters (Steam tag ids).
@@ -94,15 +94,120 @@ fn snapshot<T: Clone>(slot: &Shared<T>) -> Option<Result<T, String>> {
     }
 }
 
+/// What comes after a page of results.
+#[derive(Clone, Copy)]
+pub(super) enum Rest {
+    /// How many results there are in all.
+    Total(u64),
+    /// With a price limit the total is unknown: only where the next page
+    /// starts, if there is one.
+    Next(Option<u32>),
+}
+
+/// Previous/Next under a page of 48 results. Returns the page to show.
+fn pager(ui: &mut Ui, t: &Theme, page: u32, rest: Rest) -> u32 {
+    let (label, more) = match rest {
+        Rest::Total(total) => {
+            let pages = total.div_ceil(48).max(1) as u32;
+            (t!("Page {page} of {pages}", page = page + 1, pages = pages), page + 1 < pages)
+        }
+        Rest::Next(next) => (t!("Page {page}", page = page + 1), next.is_some()),
+    };
+    let mut to = page;
+    ui.horizontal(|ui| {
+        ui.add_enabled_ui(page > 0, |ui| {
+            if w::button(ui, t, Some(icons::BACK), t!("Previous"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                to -= 1;
+            }
+        });
+        ui.label(w::text(label, 13.0, t.text_dim));
+        ui.add_enabled_ui(more, |ui| {
+            if w::button(ui, t, Some(icons::CARET_RIGHT), t!("Next"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                to += 1;
+            }
+        });
+    });
+    to
+}
+
+/// The title and full-list query behind a front-page section.
+fn section_query(id: &str) -> Option<(&'static str, Filters)> {
+    let (title, sort) = match id {
+        "specials" => ("Specials", Sort::TopSellers),
+        "top_sellers" => ("Top Sellers", Sort::TopSellers),
+        "new_releases" => ("New Releases", Sort::NewAndTrending),
+        "coming_soon" => ("Coming Soon", Sort::Popular),
+        _ => return None,
+    };
+    Some((title, Filters { sort, only_discounted: id == "specials", coming_soon: id == "coming_soon", ..Default::default() }))
+}
+
 impl Store {
+    /// "See all" of a store shelf. Steam's own sections list every match in
+    /// pages (the front page only gets a short preview); personal shelves are
+    /// already complete.
+    pub(super) fn section(&mut self, ui: &mut Ui, t: &Theme, id: &str) {
+        let Some((title, mut f)) = section_query(id) else {
+            let Some(personal) = self.personal_sections() else {
+                w::loading(ui, t, t!("Loading…"));
+                return;
+            };
+            let Some(s) = personal.iter().find(|s| s.id == id) else { return };
+            let items: Vec<_> = s.items.iter().filter(|i| self.safe(i.app_id) == Some(true)).collect();
+            w::page_title(ui, t, &s.title, Some(&t!("{n} games", n = items.len())));
+            self.grid(ui, t, &items);
+            return;
+        };
+        f.hidden_descriptors = self.hidden.iter().copied().collect();
+        let page = self.section_page.get(id).copied().unwrap_or(0);
+        if self.query.as_ref().is_none_or(|(key, p, _)| *key != f || *p != page) {
+            let (api, ff) = (self.api.clone(), f.clone());
+            let slot = self.fetch(async move { api.query(&ff, page * 48, 48).await.map(|(items, total)| std::sync::Arc::new((items, Rest::Total(total)))) });
+            self.query = Some((f, page, slot));
+        }
+        let Some((_, _, slot)) = &self.query else { return };
+        let title = i18n::tr_dyn(title);
+        match snapshot(slot) {
+            None => {
+                w::page_title(ui, t, &title, None);
+                w::loading(ui, t, t!("Loading…"));
+            }
+            Some(Err(e)) => {
+                w::page_title(ui, t, &title, None);
+                w::empty(ui, t, icons::WARNING, t!("The store didn't load"), &e);
+            }
+            Some(Ok(result)) => {
+                let (items, rest) = result.as_ref();
+                let count = if let Rest::Total(n) = rest { Some(t!("{n} games", n = super::thousands(*n))) } else { None };
+                w::page_title(ui, t, &title, count.as_deref());
+                // Steam already left out the hidden kinds of content.
+                let items: Vec<_> = items.iter().filter(|i| self.safe(i.app_id) != Some(false)).cloned().map(super::query_card).collect();
+                self.grid(ui, t, &items.iter().collect::<Vec<_>>());
+                let to = pager(ui, t, page, *rest);
+                self.section_page.insert(id.to_string(), to);
+            }
+        }
+    }
+
     // ---------- browse ----------
 
     pub(super) fn browse_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let mut f = self.filters.clone();
-        f.hidden_descriptors = self.hidden.iter().copied().collect();
+        // The AI pseudo descriptors are filtered client-side below, not by Steam.
+        f.hidden_descriptors = self.hidden.iter().copied().filter(|d| !store::browse::is_pseudo_descriptor(*d)).collect();
         if self.query.as_ref().is_none_or(|(key, page, _)| *key != f || *page != self.browse_page) {
-            let (api, ff, start) = (self.api.clone(), f.clone(), self.browse_page * 48);
-            let slot = self.fetch(async move { api.query(&ff, start, 48).await.map(std::sync::Arc::new) });
+            let (api, ff, page) = (self.api.clone(), f.clone(), self.browse_page);
+            let start = if page == 0 { 0 } else { self.page_starts.get(page as usize).copied().unwrap_or(page * 48) };
+            let slot = self.fetch(async move {
+                let (items, rest) = if ff.max_price.is_some() {
+                    let (items, next) = api.query_under(&ff, start, 48).await?;
+                    (items, Rest::Next(next))
+                } else {
+                    let (items, total) = api.query(&ff, page * 48, 48).await?;
+                    (items, Rest::Total(total))
+                };
+                Ok(std::sync::Arc::new((items, rest)))
+            });
             self.query = Some((f.clone(), self.browse_page, slot));
         }
         ui.horizontal_top(|ui| {
@@ -117,32 +222,27 @@ impl Store {
                     None => w::loading(ui, t, t!("Searching…")),
                     Some(Err(e)) => w::empty(ui, t, icons::WARNING, t!("Search failed"), &e),
                     Some(Ok(result)) => {
-                        let (items, total) = result.as_ref();
+                        let (items, rest) = result.as_ref();
+                        if let Rest::Next(Some(next)) = rest {
+                            self.page_starts.resize(self.browse_page as usize + 1, 0);
+                            self.page_starts.push(*next);
+                        }
                         let owned = |id: &AppId| self.owned.contains(id);
                         let items: Vec<_> = items.iter().filter(|i| !self.hide_owned || !owned(&i.app_id)).collect();
-                        ui.label(w::text(t!("{n} results", n = total), 13.5, t.text_dim));
-                        ui.add_space(8.0);
+                        // Steam's query can't exclude AI games: filter client-side (unknown = shown until known).
+                        let items: Vec<_> = if self.ai_filter_on() { items.into_iter().filter(|i| self.safe(i.app_id) != Some(false)).collect() } else { items };
+                        if let Rest::Total(total) = rest {
+                            ui.label(w::text(t!("{n} results", n = total), 13.5, t.text_dim));
+                            ui.add_space(8.0);
+                        }
                         for it in &items {
                             if self.result_row(ui, t, ctx, it, None) {
                                 self.open(View::App(it.app_id));
                             }
                             ui.add_space(6.0);
                         }
-                        let pages = total.div_ceil(48).max(1) as u32;
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.add_enabled_ui(self.browse_page > 0, |ui| {
-                                if w::button(ui, t, Some(icons::BACK), t!("Previous"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                    self.browse_page -= 1;
-                                }
-                            });
-                            ui.label(w::text(t!("Page {page} of {pages}", page = self.browse_page + 1, pages = pages), 13.0, t.text_dim));
-                            ui.add_enabled_ui(self.browse_page + 1 < pages, |ui| {
-                                if w::button(ui, t, Some(icons::CARET_RIGHT), t!("Next"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                                    self.browse_page += 1;
-                                }
-                            });
-                        });
+                        self.browse_page = pager(ui, t, self.browse_page, *rest);
                     }
                 }
             });
@@ -1278,7 +1378,17 @@ fn discount_ends_at(ends: u64, now: u64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{WishView, browse_filter_count, discount_ends_at, wishlist_filter_count};
+    use super::{Sort, WishView, browse_filter_count, discount_ends_at, section_query, wishlist_filter_count};
+
+    #[test]
+    fn front_sections_have_a_full_list() {
+        let f = |id| section_query(id).unwrap().1;
+        assert_eq!(f("top_sellers").sort, Sort::TopSellers);
+        assert!(f("specials").only_discounted && !f("specials").coming_soon);
+        assert!(!f("new_releases").only_discounted && !f("new_releases").coming_soon);
+        assert!(f("coming_soon").coming_soon);
+        assert!(section_query("you-friends").is_none());
+    }
 
     #[test]
     fn counts_browse_and_wishlist_filters_accurately() {

@@ -1,5 +1,38 @@
 # Changelog
 
+## [1.0.0-rc8](https://github.com/mollie2999/Aurora/compare/v1.0.0-rc7...v1.0.0-rc8) (2026-12-24)
+
+### New
+
+* **Simplified Chinese:** 简体中文 can be picked in Settings, at first launch, in Big Picture and in the Windows setup. Store pages, news and achievements are requested from Steam in Chinese too. ([#224](https://github.com/mollie2999/Aurora/pull/224))
+* **Non-Steam games:** they now appear in Big Picture and start from there. On the desktop they have a right-click menu with Properties (name, launch options, artwork), their own Proton version on Linux, and shortcuts to their files and prefix. ([#229](https://github.com/mollie2999/Aurora/pull/229), [#230](https://github.com/mollie2999/Aurora/pull/230))
+* **Library sorting and grouping:** a clock button sorts the sidebar by recent activity, including newly added games. **Sidebar grouping** in Settings > Library also offers a flat alphabetical list, and themes can use `group_by = "none"`. ([#171](https://github.com/mollie2999/Aurora/pull/171), [#180](https://github.com/mollie2999/Aurora/pull/180))
+* **Game updates:** while you're signed in, Aurora looks for new game versions every hour. **Download all** starts every waiting update at once. ([#170](https://github.com/mollie2999/Aurora/pull/170))
+* **AI-generated content filter:** two options in Settings > Store hide games that disclose generative AI, or that the AI Check curators flag for not disclosing it. Both are off by default. ([#210](https://github.com/mollie2999/Aurora/pull/210))
+* **Compatibility tab on Linux:** choose the native version or a Proton version from a game's Properties, and open its Proton prefix folder. ([#182](https://github.com/mollie2999/Aurora/pull/182))
+* **System title bar:** an option in Settings > Interface uses your system's title bar and borders instead of Aurora's own. ([#238](https://github.com/mollie2999/Aurora/pull/238))
+* **Plugin guide:** [docs/plugins.md](https://github.com/mollie2999/Aurora/blob/main/docs/plugins.md) explains how to write a plugin, with an example. ([#223](https://github.com/mollie2999/Aurora/pull/223))
+
+### Fixes
+
+* **.deb package renamed:** Ubuntu has an unrelated package called `aurora`, which `apt upgrade` installed over the Steam client. Ours is now `aurora-steam-client`. If you use the .deb, install the new one by hand once; it removes the old package. ([#241](https://github.com/mollie2999/Aurora/pull/241))
+* **Window not appearing at launch:** Aurora could start with no visible window on Windows and Linux X11. ([#160](https://github.com/mollie2999/Aurora/pull/160), [#164](https://github.com/mollie2999/Aurora/pull/164))
+* **Store prices and lists:** prices show in your own currency everywhere, Top Sellers, Specials, New Releases and Coming Soon show Steam's full lists, and price limits in Browse work. ([#225](https://github.com/mollie2999/Aurora/pull/225))
+* **Store search:** the search field stays visible and no longer runs into Wishlist. ([#185](https://github.com/mollie2999/Aurora/pull/185))
+* **Game downloads:** files meant only for Steam China are no longer downloaded. ([#161](https://github.com/mollie2999/Aurora/pull/161))
+* **Workshop items missing in games:** Aurora's library folders are now also written to Steam's own list, so games installed there find their Workshop items. ([#157](https://github.com/mollie2999/Aurora/pull/157))
+* **Launching:** tModLoader and other games started by a script launch again, and `steam://rungameid` links and desktop shortcuts use the game's launch options. ([#163](https://github.com/mollie2999/Aurora/pull/163), [#232](https://github.com/mollie2999/Aurora/pull/232))
+* **Library artwork:** covers without a vertical picture are no longer cropped, and custom artwork shows. ([#188](https://github.com/mollie2999/Aurora/pull/188))
+* **Overlay input:** the overlay on Linux recognises the focused window in more Proton games. ([#158](https://github.com/mollie2999/Aurora/pull/158))
+* **Sign-in:** the message after a wrong password stays on screen. ([#155](https://github.com/mollie2999/Aurora/pull/155))
+* **Themes:** they load when `/home` is a link, as on Bazzite and Fedora Atomic. Panels follow the rounded window corners, the avatar halo is even, and the launch spinner has room. ([#187](https://github.com/mollie2999/Aurora/pull/187), [#235](https://github.com/mollie2999/Aurora/pull/235), [#236](https://github.com/mollie2999/Aurora/pull/236), [#237](https://github.com/mollie2999/Aurora/pull/237))
+
+### Credits
+
+* Thanks to **[@aaronflorey](https://github.com/aaronflorey)** for the hourly update check, Download all and sorting by recent activity ([#170](https://github.com/mollie2999/Aurora/pull/170), [#171](https://github.com/mollie2999/Aurora/pull/171)).
+* Thanks to **[@ludoleprolo](https://github.com/ludoleprolo)** for the sidebar grouping options and the Compatibility tab ([#180](https://github.com/mollie2999/Aurora/pull/180), [#182](https://github.com/mollie2999/Aurora/pull/182)).
+* Thanks to **[@superresistant](https://github.com/superresistant)** for the AI-generated content filter ([#210](https://github.com/mollie2999/Aurora/pull/210)).
+
 ## [1.0.0-rc7](https://github.com/mollie2999/Aurora/compare/v1.0.0-rc6...v1.0.0-rc7) (2026-11-29)
 
 ### New

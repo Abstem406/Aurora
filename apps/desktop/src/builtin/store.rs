@@ -12,7 +12,7 @@ use model::AppId;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
-use store::browse::BrowseInfo;
+use store::browse::{AI_DISCLOSED, AI_FLAGGED, BrowseInfo};
 use store::{Details, Item, Section, StoreClient, html::Block};
 use ui::{Theme, icons, widgets as w};
 
@@ -90,7 +90,11 @@ pub struct Store {
     ratings: Arc<Mutex<HashMap<AppId, Vec<u32>>>>,
     ratings_pending: Vec<AppId>,
     ratings_busy: Arc<Mutex<bool>>,
-    /// Descriptor ids the user chose to hide.
+    /// Steam "AI Generated Content Disclosure" text per app (from the same batches).
+    ai_notes: Arc<Mutex<HashMap<AppId, String>>>,
+    /// Apps the AI Check curators flag for undisclosed AI content.
+    ai_flagged: Arc<Mutex<AiFlagged>>,
+    /// Descriptor ids the user chose to hide (incl. the AI pseudo descriptors).
     hidden: std::collections::BTreeSet<u32>,
     /// Mature pages the user chose to view this session.
     allowed: HashSet<AppId>,
@@ -117,6 +121,8 @@ pub struct Store {
     hero: usize,
     hero_changed: f64,
     shelf_page: HashMap<String, usize>,
+    /// The page shown in each full section list (Top Sellers, Specials…).
+    section_page: HashMap<String, u32>,
     shot: usize,
     /// The strip item last scrolled into view, so a new pick gets centered once.
     shot_centered: Option<usize>,
@@ -129,7 +135,9 @@ pub struct Store {
     drawn_frame: u64,
     filters: store::query::Filters,
     browse_page: u32,
-    query: Option<(store::query::Filters, u32, Shared<Arc<(Vec<store::query::QueryItem>, u64)>>)>,
+    /// Where each Browse page starts in Steam's list, with a price limit.
+    page_starts: Vec<u32>,
+    query: Option<(store::query::Filters, u32, Shared<Arc<(Vec<store::query::QueryItem>, more::Rest)>>)>,
     hide_owned: bool,
     wish: more::WishView,
     wish_items: Option<(Vec<AppId>, Shared<Arc<[store::query::QueryItem]>>)>,
@@ -152,6 +160,26 @@ struct Saved {
     hidden: Vec<u32>,
     itad_key: String,
     price_log: std::collections::BTreeMap<AppId, Vec<(u64, u64)>>,
+    ai_flagged: Vec<AppId>,
+    ai_flagged_at: u64,
+}
+
+/// The AI Check curators' list, refreshed once a day while the filter is on.
+#[derive(Default)]
+struct AiFlagged {
+    ids: std::collections::BTreeSet<AppId>,
+    /// Unix seconds of the last successful download (0 = never).
+    fetched_at: u64,
+    busy: bool,
+    /// The last attempt failed (details are in the log).
+    failed: bool,
+    last_try: Option<std::time::Instant>,
+}
+
+const AI_FLAGGED_MAX_AGE: u64 = 24 * 3600;
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
 impl Store {
@@ -174,6 +202,8 @@ impl Store {
             ratings: Default::default(),
             ratings_pending: Vec::new(),
             ratings_busy: Default::default(),
+            ai_notes: Default::default(),
+            ai_flagged: Default::default(),
             hidden: [3, 4].into_iter().collect(),
             allowed: Default::default(),
             bar_query: String::new(),
@@ -190,6 +220,7 @@ impl Store {
             demo_wish_added: Vec::new(),
             filters: Default::default(),
             browse_page: 0,
+            page_starts: Vec::new(),
             query: None,
             hide_owned: false,
             wish: Default::default(),
@@ -212,6 +243,7 @@ impl Store {
             hero: 0,
             hero_changed: 0.0,
             shelf_page: HashMap::new(),
+            section_page: HashMap::new(),
             shot: 0,
             shot_centered: None,
             owned: Default::default(),
@@ -273,7 +305,7 @@ impl Store {
         self.touch(id);
         if !self.browse.contains_key(&id) {
             let api = self.api.clone();
-            let slot = self.fetch(async move { api.browse(&[id]).await.map(|mut v| Arc::new(v.pop().unwrap_or_default())) });
+            let slot = self.fetch(async move { api.browse(&[id], false).await.map(|mut v| Arc::new(v.pop().unwrap_or_default())) });
             self.browse.insert(id, slot);
         }
         match &*self.browse[&id].lock().unwrap() {
@@ -370,6 +402,7 @@ impl Store {
             self.tv_search = None;
             self.tags = None;
             self.ratings.lock().unwrap().clear();
+            self.ai_notes.lock().unwrap().clear();
         }
         true
     }
@@ -377,6 +410,16 @@ impl Store {
     /// `Some(true)` = fine to show, `Some(false)` = filtered out by the
     /// user's content preferences, `None` = not known yet (show a placeholder).
     fn safe(&mut self, id: AppId) -> Option<bool> {
+        if self.hidden.contains(&AI_FLAGGED) {
+            let f = self.ai_flagged.lock().unwrap();
+            if f.ids.contains(&id) {
+                return Some(false);
+            }
+            // First download still running: nothing is known yet.
+            if f.fetched_at == 0 && f.busy {
+                return None;
+            }
+        }
         if let Some(ids) = self.ratings.lock().unwrap().get(&id) {
             return Some(!ids.iter().any(|d| self.hidden.contains(d)));
         }
@@ -386,23 +429,80 @@ impl Store {
         None
     }
 
+    /// True if either AI filter is on.
+    fn ai_filter_on(&self) -> bool {
+        self.hidden.contains(&AI_DISCLOSED) || self.hidden.contains(&AI_FLAGGED)
+    }
+
+    /// Download the AI Check curators' list when the filter is on and the
+    /// copy is older than a day (failures retry after an hour).
+    fn refresh_ai_flagged(&mut self) {
+        if !self.hidden.contains(&AI_FLAGGED) {
+            return;
+        }
+        {
+            let mut f = self.ai_flagged.lock().unwrap();
+            let fresh = unix_now().abs_diff(f.fetched_at) < AI_FLAGGED_MAX_AGE;
+            let backoff = f.last_try.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3600));
+            if f.busy || fresh || backoff {
+                return;
+            }
+            f.busy = true;
+            f.last_try = Some(std::time::Instant::now());
+        }
+        let (api, out, ctx) = (self.api.clone(), self.ai_flagged.clone(), self.egui.clone());
+        self.rt.spawn(async move {
+            let r = api.ai_flagged().await;
+            {
+                let mut f = out.lock().unwrap();
+                f.busy = false;
+                match r {
+                    // An empty answer means the curator pages changed shape: keep the old list.
+                    Ok(ids) if ids.is_empty() => {
+                        tracing::warn!("AI Check list came back empty; keeping {} cached ids", f.ids.len());
+                        f.failed = true;
+                    }
+                    Ok(ids) => {
+                        tracing::info!("AI Check list: {} flagged games", ids.len());
+                        f.ids = ids;
+                        f.fetched_at = unix_now();
+                        f.failed = false;
+                    }
+                    Err(e) => {
+                        tracing::warn!("AI Check list: {e}");
+                        f.failed = true;
+                    }
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
     /// Fetch content descriptors for everything that asked this frame.
     fn flush_ratings(&mut self) {
+        self.refresh_ai_flagged();
         if self.ratings_pending.is_empty() || *self.ratings_busy.lock().unwrap() {
             return;
         }
         *self.ratings_busy.lock().unwrap() = true;
         let ids: Vec<AppId> = self.ratings_pending.drain(..).take(100).collect();
-        let (api, out, busy, ctx) = (self.api.clone(), self.ratings.clone(), self.ratings_busy.clone(), self.egui.clone());
+        let ai = self.hidden.contains(&AI_DISCLOSED);
+        let (api, out, notes, busy, ctx) = (self.api.clone(), self.ratings.clone(), self.ai_notes.clone(), self.ratings_busy.clone(), self.egui.clone());
         self.rt.spawn(async move {
-            match api.browse(&ids).await {
+            match api.browse(&ids, ai).await {
                 Ok(items) => {
                     let mut m = out.lock().unwrap();
+                    let mut n = notes.lock().unwrap();
                     for id in &ids {
                         m.insert(*id, Vec::new());
                     }
                     for i in items {
-                        m.insert(i.app_id, i.content_descriptors);
+                        let mut d = i.content_descriptors;
+                        if let Some(text) = i.ai_notes {
+                            d.push(AI_DISCLOSED);
+                            n.insert(i.app_id, text);
+                        }
+                        m.insert(i.app_id, d);
                     }
                 }
                 Err(e) => tracing::warn!("content ratings: {e}"),
@@ -424,6 +524,10 @@ impl Store {
         // so Back returns to the previous store page.
         if !self.in_nav && view != self.view {
             self.nav_out = Some(view_arg(&view));
+            // Back keeps the page you were on; opening a section starts at the top.
+            if let View::Section(id) = &view {
+                self.section_page.remove(id);
+            }
         }
         self.view = view;
     }
@@ -486,8 +590,7 @@ impl Store {
             } else {
                 self.demo_wish_removed.remove(&id);
                 if !self.demo_wish_added.iter().any(|(x, _)| *x == id) {
-                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                    self.demo_wish_added.push((id, now));
+                    self.demo_wish_added.push((id, unix_now()));
                 }
             }
             self.wish.pending = None;
@@ -566,6 +669,10 @@ impl Store {
         if let Some(classified) = self.shown(id) {
             return Some(Ok(classified));
         }
+        // The details call has no AI disclosure: wait for the browse batch.
+        if self.ai_filter_on() {
+            return None;
+        }
         self.details_result(id).map(|result| result.map(|details| {
             !details.content_descriptors.iter().any(|descriptor| self.hidden.contains(descriptor))
         }))
@@ -582,8 +689,8 @@ impl Store {
         self.details(id)
     }
 
-    /// `Some(true)` = fine to show, `Some(false)` = hidden by the mature
-    /// content settings, `None` = not known yet.
+    /// `Some(true)` = fine to show, `Some(false)` = hidden by the user's
+    /// content preferences, `None` = not known yet.
     pub(crate) fn shown(&mut self, id: AppId) -> Option<bool> {
         let r = self.safe(id);
         self.flush_ratings();
@@ -744,7 +851,11 @@ impl Extension for Store {
             });
             ui.add_space(4.0);
             match self.view.clone() {
-                View::App(id) if !self.allowed.contains(&id) && self.details_mature(id) => self.mature_gate(ui, &t, id),
+                View::App(id) if !self.allowed.contains(&id) => match self.gated(id) {
+                    Some(true) => self.mature_gate(ui, &t, id),
+                    Some(false) => self.app_page(ui, &t, ctx, id),
+                    None => w::loading(ui, &t, t!("Loading game…")),
+                },
                 View::App(id) => self.app_page(ui, &t, ctx, id),
                 View::Discovery(pos) => self.discovery_page(ui, &t, ctx, pos),
                 view => {
@@ -796,6 +907,45 @@ impl Extension for Store {
             }
         }
         ui.add_space(14.0);
+        ui.label(w::text_semibold(t!("AI-generated content"), 15.0, t.text));
+        ui.add(egui::Label::new(w::text(t!("Choose whether the store shows games that use generative AI. Hidden games don't appear in lists, and opening one asks first."), 12.5, t.text_dim)).wrap());
+        ui.add_space(8.0);
+        for (id, label) in AI_DESCRIPTORS {
+            let mut show = !self.hidden.contains(id);
+            if w::check(ui, &t, &mut show, w::text(i18n::tr_dyn(label), 14.0, t.text)).changed() {
+                if show {
+                    self.hidden.remove(id);
+                } else {
+                    self.hidden.insert(*id);
+                    if *id == AI_DISCLOSED {
+                        // Cached verdicts were fetched without the AI disclosure.
+                        // New maps: a batch still running writes to the old ones.
+                        self.ratings = Default::default();
+                        self.ai_notes = Default::default();
+                    }
+                }
+            }
+        }
+        self.refresh_ai_flagged();
+        ui.horizontal(|ui| {
+            if self.hidden.contains(&AI_FLAGGED) {
+                let f = self.ai_flagged.lock().unwrap();
+                let days = unix_now().abs_diff(f.fetched_at) / 86400;
+                let status = match (f.busy, f.fetched_at, f.failed) {
+                    (true, _, _) => t!("Downloading the AI Check list…").to_string(),
+                    (false, 0, true) => t!("Couldn't download the AI Check list. Trying again in an hour.").to_string(),
+                    (false, 0, false) => t!("The AI Check list downloads in the background.").to_string(),
+                    (false, _, true) => t!("{n} games flagged · update failed, trying again in an hour", n = f.ids.len()),
+                    (false, _, false) if days == 0 => t!("{n} games flagged · list updated today", n = f.ids.len()),
+                    (false, _, false) => t!("{n} games flagged · list updated {days} day(s) ago", n = f.ids.len(), days = days),
+                };
+                ui.label(w::text(status, 12.0, t.text_faint));
+            }
+            if ui.link(w::text(t!("About AI Check"), 12.0, t.accent)).clicked() {
+                crate::links::open_http("https://store.steampowered.com/curator/45255963/");
+            }
+        });
+        ui.add_space(14.0);
         ui.label(w::text_semibold(t!("Price history"), 15.0, t.text));
         ui.add(egui::Label::new(w::text(t!("Paste a free IsThereAnyDeal API key to see each game's price history and all-time low on its store page. Get one at isthereanydeal.com/apps/my."), 12.5, t.text_dim)).wrap());
         ui.horizontal(|ui| {
@@ -815,7 +965,15 @@ impl Extension for Store {
     }
 
     fn save(&self) -> Option<String> {
-        serde_json::to_string(&Saved { hidden: self.hidden.iter().copied().collect(), itad_key: self.itad_key.clone(), price_log: self.price_log.clone() }).ok()
+        let f = self.ai_flagged.lock().unwrap();
+        serde_json::to_string(&Saved {
+            hidden: self.hidden.iter().copied().collect(),
+            itad_key: self.itad_key.clone(),
+            price_log: self.price_log.clone(),
+            ai_flagged: f.ids.iter().copied().collect(),
+            ai_flagged_at: f.fetched_at,
+        })
+        .ok()
     }
 
     fn load(&mut self, data: &str) {
@@ -823,6 +981,9 @@ impl Extension for Store {
             self.hidden = saved.hidden.into_iter().collect();
             self.itad_key = saved.itad_key;
             self.price_log = saved.price_log;
+            let mut f = self.ai_flagged.lock().unwrap();
+            f.ids = saved.ai_flagged.into_iter().collect();
+            f.fetched_at = saved.ai_flagged_at;
         } else if let Ok(h) = serde_json::from_str(data) {
             // Older format: just the hidden descriptors.
             self.hidden = h;
@@ -850,6 +1011,55 @@ fn pad_margin(ui: &Ui, max: f32) -> f32 {
     ((ui.available_width() - max) / 2.0).max(28.0)
 }
 
+const SUBNAV_ITEM_SPACING: f32 = 6.0;
+const SUBNAV_SEARCH_LEADING_SPACE: f32 = 4.0;
+const SUBNAV_RIGHT_GAP: f32 = 8.0;
+const SUBNAV_MIN_SEARCH_W: f32 = 120.0;
+const SUBNAV_SAVED_TAB_MIN_SEARCH_W: f32 = 150.0;
+const SUBNAV_MAX_SEARCH_W: f32 = 320.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SubnavMiddleLayout {
+    /// Whether the saved search shortcut tab fits on the primary row alongside the search box.
+    show_saved_tab_inline: bool,
+    /// Width of the search box on the primary row, or `None` when it wraps to a second row.
+    inline_search_width: Option<f32>,
+}
+
+/// Decides how the optional saved-search tab and the Store search field fit into
+/// the remaining width between the left navigation tabs and the right-aligned
+/// Wishlist/Cart tabs.
+///
+/// The search box always takes priority over the saved-search tab, never exceeds
+/// the space available before the right-aligned tabs, and wraps to a second row
+/// instead of disappearing when the primary row is too narrow.
+fn plan_subnav_middle(available_width: f32, right_tabs_width: f32, saved_tab_width: Option<f32>) -> SubnavMiddleLayout {
+    let middle_space = (available_width - right_tabs_width - SUBNAV_RIGHT_GAP).max(0.0);
+
+    if let Some(tab_w) = saved_tab_width {
+        let after_tab = middle_space - tab_w - SUBNAV_ITEM_SPACING - SUBNAV_SEARCH_LEADING_SPACE;
+        if after_tab >= SUBNAV_SAVED_TAB_MIN_SEARCH_W {
+            return SubnavMiddleLayout {
+                show_saved_tab_inline: true,
+                inline_search_width: Some(after_tab.min(SUBNAV_MAX_SEARCH_W)),
+            };
+        }
+    }
+
+    let search_space = middle_space - SUBNAV_SEARCH_LEADING_SPACE;
+    if search_space >= SUBNAV_MIN_SEARCH_W {
+        SubnavMiddleLayout {
+            show_saved_tab_inline: false,
+            inline_search_width: Some(search_space.min(SUBNAV_MAX_SEARCH_W)),
+        }
+    } else {
+        SubnavMiddleLayout {
+            show_saved_tab_inline: false,
+            inline_search_width: None,
+        }
+    }
+}
+
 impl Store {
     fn front_data(&self) -> Option<Result<Arc<StoreFront>, String>> {
         match &*self.front.as_ref()?.lock().unwrap() {
@@ -859,82 +1069,113 @@ impl Store {
         }
     }
 
-    /// Single-line Store bar: Home, Browse dropdown (filters + lists), Discovery queue,
+    /// Store bar: Home, Browse dropdown (filters + lists), Discovery queue,
     /// search-as-you-type search box, and Wishlist & Cart on the right.
+    /// Wraps the search box onto a second row if the primary row is too narrow.
     fn subnav(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let width = ui.available_width();
         let (bar, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
-        let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(Layout::left_to_right(Align::Center)));
-        let ui = &mut row;
-        ui.spacing_mut().item_spacing.x = 6.0;
-
-        if w::nav_tab_icon(ui, t, Some(icons::SPARKLE), t!("Featured"), self.view == View::Home, 34.0).clicked() {
-            self.open(View::Home);
-        }
-        let in_browse = matches!(self.view, View::Browse | View::Section(_));
-        let browse_btn = w::nav_tab_icon(ui, t, Some(icons::SLIDERS), &format!("{}  {}", t!("Browse|store"), icons::CARET_DOWN), in_browse, 34.0);
-        egui::Popup::from_toggle_button_response(&browse_btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(230.0).show(|ui| {
-            w::menu_spacing(ui);
-            if w::menu_item(ui, t, icons::SLIDERS, t!("All games, with filters")).clicked() {
-                self.open(View::Browse);
-                ui.close();
-            }
-            let front = self.front_data().and_then(Result::ok);
-            for s in front.as_deref().into_iter().flat_map(|(_, sections)| sections) {
-                let icon = match s.id.as_str() {
-                    "specials" => icons::TAG,
-                    "top_sellers" => icons::FIRE,
-                    "new_releases" => icons::STAR,
-                    _ => icons::CALENDAR,
-                };
-                if w::menu_item(ui, t, icon, &i18n::tr_dyn(&s.title)).clicked() {
-                    self.open(View::Section(s.id.clone()));
-                    ui.close();
-                }
-            }
-        });
-        if ctx.state.steam_id != 0
-            && w::nav_tab_icon(ui, t, Some(icons::STACK), t!("Discovery queue"), matches!(self.view, View::Discovery(_)), 34.0).clicked()
-        {
-            self.open(View::Discovery(0));
-        }
-        if w::nav_tab_icon(ui, t, Some(icons::GIFT), t!("Points Shop"), self.view == View::Points, 34.0).clicked() {
-            self.open(View::Points);
-        }
-        if let Some((q, _)) = &self.search {
-            let q = q.clone();
+        let tab_w = |lbl: &str| ui.painter().layout_no_wrap(lbl.to_string(), w::font_medium(13.0), t.text).size().x + 48.0;
+        let saved_tab = self.search.as_ref().map(|(q, _)| {
             let (label, view) = match q.split_once(':') {
                 Some((kind, name)) if kind == "developer" || kind == "publisher" => (name.to_string(), View::Creator(kind.to_string(), name.to_string())),
                 _ => (format!("“{q}”"), View::Search(q.clone())),
             };
-            if ui.available_width() > 540.0 && w::nav_tab_icon(ui, t, Some(icons::SEARCH), &label, self.view == view, 34.0).clicked() {
-                self.open(view);
-            }
-        }
-
+            let w = tab_w(&label);
+            (label, view, w)
+        });
         let cart = ctx.state.cart.as_ref().map(|c| c.len()).unwrap_or(0);
         let wish = self.wishlist_entries(ctx).map(|w| w.len()).unwrap_or(0);
         let cart_label = format!("{} ({cart})", t!("Cart"));
         let wish_label = format!("{} ({wish})", t!("Wishlist"));
-        let tab_w = |lbl: &str| ui.painter().layout_no_wrap(lbl.to_string(), w::font_medium(13.0), t.text).size().x + 48.0;
-        let right_reserve = tab_w(&cart_label) + if ctx.state.steam_id != 0 { tab_w(&wish_label) + 6.0 } else { 0.0 } + 16.0;
-        let search_w = (ui.available_width() - right_reserve).clamp(150.0, 320.0);
-        if ui.available_width() > right_reserve + 90.0 {
-            ui.add_space(4.0);
-            self.search_box(ui, t, ctx, search_w);
+        let right_tabs_w = tab_w(&cart_label) + if ctx.state.steam_id != 0 { tab_w(&wish_label) + SUBNAV_ITEM_SPACING } else { 0.0 };
+
+        let mut search_wrapped = false;
+        {
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(Layout::left_to_right(Align::Center)));
+            let ui = &mut row;
+            ui.spacing_mut().item_spacing.x = SUBNAV_ITEM_SPACING;
+
+            if w::nav_tab_icon(ui, t, Some(icons::SPARKLE), t!("Featured"), self.view == View::Home, 34.0).clicked() {
+                self.open(View::Home);
+            }
+            let in_browse = matches!(self.view, View::Browse | View::Section(_));
+            let browse_btn = w::nav_tab_icon(ui, t, Some(icons::SLIDERS), &format!("{}  {}", t!("Browse|store"), icons::CARET_DOWN), in_browse, 34.0);
+            egui::Popup::from_toggle_button_response(&browse_btn).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).width(230.0).show(|ui| {
+                w::menu_spacing(ui);
+                if w::menu_item(ui, t, icons::SLIDERS, t!("All games, with filters")).clicked() {
+                    self.open(View::Browse);
+                    ui.close();
+                }
+                let front = self.front_data().and_then(Result::ok);
+                for s in front.as_deref().into_iter().flat_map(|(_, sections)| sections) {
+                    let icon = match s.id.as_str() {
+                        "specials" => icons::TAG,
+                        "top_sellers" => icons::FIRE,
+                        "new_releases" => icons::STAR,
+                        _ => icons::CALENDAR,
+                    };
+                    if w::menu_item(ui, t, icon, &i18n::tr_dyn(&s.title)).clicked() {
+                        self.open(View::Section(s.id.clone()));
+                        ui.close();
+                    }
+                }
+            });
+            if ctx.state.steam_id != 0
+                && w::nav_tab_icon(ui, t, Some(icons::STACK), t!("Discovery queue"), matches!(self.view, View::Discovery(_)), 34.0).clicked()
+            {
+                self.open(View::Discovery(0));
+            }
+            if w::nav_tab_icon(ui, t, Some(icons::GIFT), t!("Points Shop"), self.view == View::Points, 34.0).clicked() {
+                self.open(View::Points);
+            }
+
+            let layout = plan_subnav_middle(ui.available_width(), right_tabs_w, saved_tab.as_ref().map(|(_, _, w)| *w));
+            if layout.show_saved_tab_inline {
+                if let Some((label, view, _)) = &saved_tab {
+                    if w::nav_tab_icon(ui, t, Some(icons::SEARCH), label, self.view == *view, 34.0).clicked() {
+                        self.open(view.clone());
+                    }
+                }
+            }
+            if let Some(search_w) = layout.inline_search_width {
+                ui.add_space(SUBNAV_SEARCH_LEADING_SPACE);
+                self.search_box(ui, t, ctx, search_w);
+            } else {
+                search_wrapped = true;
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = SUBNAV_ITEM_SPACING;
+                if w::nav_tab_icon(ui, t, Some(icons::CART), &cart_label, self.view == View::Cart, 34.0).clicked() {
+                    self.open(View::Cart);
+                }
+                if ctx.state.steam_id != 0
+                    && w::nav_tab_icon(ui, t, Some(icons::HEART), &wish_label, self.view == View::Wishlist, 34.0).clicked()
+                {
+                    self.open(View::Wishlist);
+                }
+            });
         }
 
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if w::nav_tab_icon(ui, t, Some(icons::CART), &cart_label, self.view == View::Cart, 34.0).clicked() {
-                self.open(View::Cart);
-            }
-            if ctx.state.steam_id != 0
-                && w::nav_tab_icon(ui, t, Some(icons::HEART), &wish_label, self.view == View::Wishlist, 34.0).clicked()
-            {
-                self.open(View::Wishlist);
-            }
-        });
+        if search_wrapped {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = SUBNAV_ITEM_SPACING;
+                let row_w = ui.available_width();
+                if let Some((label, view, tab_w)) = &saved_tab {
+                    let after_tab = row_w - *tab_w - SUBNAV_ITEM_SPACING;
+                    if after_tab >= SUBNAV_SAVED_TAB_MIN_SEARCH_W {
+                        if w::nav_tab_icon(ui, t, Some(icons::SEARCH), label, self.view == *view, 34.0).clicked() {
+                            self.open(view.clone());
+                        }
+                        self.search_box(ui, t, ctx, after_tab.min(SUBNAV_MAX_SEARCH_W));
+                        return;
+                    }
+                }
+                self.search_box(ui, t, ctx, row_w.min(SUBNAV_MAX_SEARCH_W));
+            });
+        }
     }
 
     fn home(&mut self, ui: &mut Ui, t: &Theme) {
@@ -1220,17 +1461,6 @@ impl Store {
         }
     }
 
-    fn section(&mut self, ui: &mut Ui, t: &Theme, id: &str) {
-        let Some(Ok(front)) = self.front_data() else {
-            w::loading(ui, t, t!("Loading…"));
-            return;
-        };
-        let Some(s) = front.1.iter().find(|s| s.id == id) else { return };
-        let items: Vec<_> = s.items.iter().filter(|i| self.safe(i.app_id) == Some(true)).collect();
-        w::page_title(ui, t, &i18n::tr_dyn(&s.title), Some(&t!("{n} games", n = items.len())));
-        self.grid(ui, t, &items);
-    }
-
     fn grid(&mut self, ui: &mut Ui, t: &Theme, items: &[&Item]) {
         let gap = 16.0;
         let per = (((ui.available_width() + gap) / (272.0 + gap)).floor() as usize).max(1);
@@ -1262,9 +1492,12 @@ impl Store {
             Some(Err(e)) => w::empty(ui, t, icons::WARNING, t!("Search failed"), &e),
             Some(Ok(v)) if v.is_empty() => w::empty(ui, t, icons::SEARCH, t!("No results"), t!("Try a different name.")),
             Some(Ok(v)) => {
+                let total = v.len();
                 let v: Vec<_> = v.iter().filter(|i| self.safe(i.app_id) == Some(true)).collect();
                 if v.is_empty() && !self.ratings_pending.is_empty() {
                     w::loading(ui, t, t!("Searching…"));
+                } else if v.is_empty() {
+                    w::empty(ui, t, icons::SEARCH, t!("No results"), &t!("{n} results hidden by your store preferences.", n = total));
                 }
                 for item in &v {
                     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 84.0), Sense::click());
@@ -1973,6 +2206,11 @@ fn feature_icon(name: &str) -> &'static str {
     }
 }
 
+const AI_DESCRIPTORS: &[(u32, &str)] = &[
+    (AI_DISCLOSED, "Games with an AI disclosure on their store page"),
+    (AI_FLAGGED, "Games flagged by AI Check for undisclosed AI"),
+];
+
 const DESCRIPTORS: &[(u32, &str)] = &[
     (1, "Some nudity or sexual content"),
     (2, "Frequent violence or gore"),
@@ -1982,16 +2220,31 @@ const DESCRIPTORS: &[(u32, &str)] = &[
 ];
 
 impl Store {
-    /// True if the app's page should be gated by the user's content settings.
-    fn details_mature(&mut self, id: AppId) -> bool {
+    /// `Some(true)` if the app's page should be gated by the user's content
+    /// preferences, `None` while that isn't known yet.
+    pub(super) fn gated(&mut self, id: AppId) -> Option<bool> {
         match self.safe(id) {
-            Some(ok) => !ok,
+            Some(ok) => Some(!ok),
+            // The details call has no AI disclosure: wait for the browse batch.
+            None if self.ai_filter_on() => None,
             // Until we know, use the details call if it has already answered.
-            None => self.details(id).is_some_and(|d| d.content_descriptors.iter().any(|x| self.hidden.contains(x))),
+            None => Some(self.details(id).is_some_and(|d| d.content_descriptors.iter().any(|x| self.hidden.contains(x)))),
         }
     }
 
-    /// Steam-style mature content notice instead of the page.
+    /// One line saying why a gated page is hidden (desktop and Big Picture).
+    pub(crate) fn gate_reason(&mut self, id: AppId) -> String {
+        if self.hidden.contains(&AI_FLAGGED) && self.ai_flagged.lock().unwrap().ids.contains(&id) {
+            return t!("AI Check flags this game for AI content its store page doesn't disclose.").to_string();
+        }
+        let mature = self.ratings.lock().unwrap().get(&id).is_some_and(|d| d.iter().any(|x| *x != AI_DISCLOSED && self.hidden.contains(x)));
+        if !mature && self.hidden.contains(&AI_DISCLOSED) && self.ai_notes.lock().unwrap().contains_key(&id) {
+            return t!("This game's store page discloses generative AI, which you chose to hide.").to_string();
+        }
+        t!("This game contains content you chose to hide in your store preferences.").to_string()
+    }
+
+    /// Steam-style content notice instead of the page.
     fn mature_gate(&mut self, ui: &mut Ui, t: &Theme, id: AppId) {
         let name = self.details(id).map(|d| d.name.clone()).unwrap_or_default();
         let notes = self.details(id).and_then(|d| d.content_notes.clone());
@@ -2002,10 +2255,15 @@ impl Store {
                 ui.label(w::text(icons::WARNING, 30.0, t.away));
                 ui.label(w::text_bold(&name, 22.0, t.text));
                 ui.add_space(4.0);
-                ui.add(egui::Label::new(w::text(t!("This game contains content you chose to hide in your store preferences."), 14.0, t.text_dim)).wrap());
+                let reason = self.gate_reason(id);
+                ui.add(egui::Label::new(w::text(reason, 14.0, t.text_dim)).wrap());
                 if let Some(n) = notes {
                     ui.add_space(6.0);
                     ui.add(egui::Label::new(w::text(t!("Developer's description: {notes}", notes = n), 12.5, t.text_faint)).wrap());
+                }
+                if self.hidden.contains(&AI_DISCLOSED) && let Some(n) = self.ai_notes.lock().unwrap().get(&id).cloned() {
+                    ui.add_space(6.0);
+                    ui.add(egui::Label::new(w::text(t!("Developer's AI disclosure: {notes}", notes = n), 12.5, t.text_faint)).wrap());
                 }
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
@@ -2045,13 +2303,94 @@ pub(super) fn query_card(q: store::query::QueryItem) -> Item {
 
 #[cfg(test)]
 mod tests {
-    use super::{View, view_arg};
+    use super::{
+        SUBNAV_ITEM_SPACING, SUBNAV_MAX_SEARCH_W, SUBNAV_MIN_SEARCH_W, SUBNAV_RIGHT_GAP,
+        SUBNAV_SEARCH_LEADING_SPACE, SubnavMiddleLayout, View, plan_subnav_middle, view_arg,
+    };
 
     #[test]
     fn encodes_discovery_routes() {
         assert_eq!(view_arg(&View::Discovery(0)).as_deref(), Some("discovery"));
         assert_eq!(view_arg(&View::Discovery(4)).as_deref(), Some("discovery/4"));
         assert_eq!(view_arg(&View::Browse).as_deref(), Some("browse"));
+    }
+
+    #[test]
+    fn subnav_shows_saved_tab_and_search_when_both_fit() {
+        let layout = plan_subnav_middle(700.0, 236.0, Some(155.0));
+        assert_eq!(
+            layout,
+            SubnavMiddleLayout {
+                show_saved_tab_inline: true,
+                inline_search_width: Some(291.0),
+            }
+        );
+    }
+
+    #[test]
+    fn subnav_drops_saved_tab_before_squeezing_or_overlapping_search() {
+        // Reproduces Spanish locale with Friends closed and a saved search term:
+        // previously the saved tab rendered, leaving ~111 px, and search_w clamped up
+        // to 150 px and overlapped Wishlist.
+        let layout = plan_subnav_middle(586.0, 306.0, Some(155.0));
+        assert_eq!(
+            layout,
+            SubnavMiddleLayout {
+                show_saved_tab_inline: false,
+                inline_search_width: Some(268.0),
+            }
+        );
+
+        // Reproduces Friends open where the saved tab previously starved the search box
+        // below the show threshold so it disappeared completely.
+        let friends_open = plan_subnav_middle(540.0, 306.0, Some(155.0));
+        assert_eq!(
+            friends_open,
+            SubnavMiddleLayout {
+                show_saved_tab_inline: false,
+                inline_search_width: Some(222.0),
+            }
+        );
+    }
+
+    #[test]
+    fn subnav_wraps_search_to_second_row_when_primary_row_is_too_narrow() {
+        let layout = plan_subnav_middle(400.0, 306.0, Some(155.0));
+        assert_eq!(
+            layout,
+            SubnavMiddleLayout {
+                show_saved_tab_inline: false,
+                inline_search_width: None,
+            }
+        );
+    }
+
+    #[test]
+    fn subnav_inline_layout_never_overlaps_right_tabs() {
+        for available in (200..=1000).step_by(17) {
+            for right in [120.0_f32, 236.0, 306.0, 360.0] {
+                for saved in [None, Some(90.0_f32), Some(155.0), Some(320.0)] {
+                    let avail = available as f32;
+                    let layout = plan_subnav_middle(avail, right, saved);
+                    if let Some(search_w) = layout.inline_search_width {
+                        assert!(search_w >= SUBNAV_MIN_SEARCH_W);
+                        assert!(search_w <= SUBNAV_MAX_SEARCH_W);
+                        let saved_w = if layout.show_saved_tab_inline {
+                            saved.unwrap() + SUBNAV_ITEM_SPACING
+                        } else {
+                            0.0
+                        };
+                        let consumed = saved_w + SUBNAV_SEARCH_LEADING_SPACE + search_w;
+                        assert!(
+                            consumed + SUBNAV_RIGHT_GAP <= avail - right + 1e-3,
+                            "overlap for avail={avail}, right={right}, saved={saved:?}: consumed={consumed}"
+                        );
+                    } else {
+                        assert!(!layout.show_saved_tab_inline);
+                    }
+                }
+            }
+        }
     }
 }
 

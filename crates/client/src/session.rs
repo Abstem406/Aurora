@@ -493,6 +493,9 @@ fn cloud_lock(account: SteamId, app: AppId) -> std::sync::Arc<tokio::sync::Mutex
     lock
 }
 
+/// How often to ask Steam for new game builds while signed in.
+const LIBRARY_REFRESH: Duration = Duration::from_secs(60 * 60);
+
 /// Data the online loop keeps between messages.
 struct Online {
     conn: Connection,
@@ -532,6 +535,8 @@ struct Online {
     /// shown at start-up). Installs wait for it: the saved depot info may be
     /// out of date.
     apps_fresh: bool,
+    /// Owned packages and their access tokens, as Steam last sent them.
+    licenses: Vec<pics::License>,
     /// Games whose files are being verified, with the check's progress.
     verifying: HashMap<AppId, std::sync::Arc<local::manage::Progress>>,
     limit_kbps: u64,
@@ -674,6 +679,7 @@ async fn online(
         tool_installs: HashMap::new(),
         downloads_restored: false,
         apps_fresh: false,
+        licenses: Vec::new(),
         verifying: HashMap::new(),
         active: None,
         limit_kbps: 0,
@@ -725,6 +731,8 @@ async fn online(
     let mut connecting = false;
     let mut hb = tokio::time::interval(Duration::from_secs(info.heartbeat.clamp(5, 60) as u64));
     hb.tick().await;
+    let mut library_tick = tokio::time::interval_at(tokio::time::Instant::now() + LIBRARY_REFRESH, LIBRARY_REFRESH);
+    library_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     if offline_start {
         match offline::load_account(me) {
@@ -1998,6 +2006,20 @@ async fn online(
                     }
                 }
             }
+            // Steam only sends licenses at sign-in; new builds are found by asking.
+            _ = library_tick.tick() => {
+                if st.link == Link::Online && !st.licenses.is_empty() {
+                    let (conn, licenses, tx, me) = (st.conn.clone(), st.licenses.clone(), apps_tx.clone(), st.me);
+                    tokio::spawn(async move {
+                        match pics::resolve(&conn, &licenses, me).await {
+                            Ok(apps) => {
+                                let _ = tx.send(apps);
+                            }
+                            Err(e) => tracing::warn!("library refresh failed: {e}"),
+                        }
+                    });
+                }
+            }
             _ = hb.tick() => {
                 if st.link == Link::Online {
                     if conn.send(emsg::CLIENT_HEARTBEAT, &CMsgClientHeartBeat { send_reply: Some(false) }).is_err() {
@@ -2082,12 +2104,17 @@ impl Online {
         match p.emsg {
             emsg::CLIENT_LICENSE_LIST => {
                 let list: CMsgClientLicenseList = p.body()?;
-                let licenses: Vec<(u32, u64)> = list
+                let licenses: Vec<pics::License> = list
                     .licenses
                     .iter()
-                    .map(|l| (l.package_id(), l.access_token()))
+                    .map(|l| pics::License {
+                        package_id: l.package_id(),
+                        access_token: l.access_token(),
+                        created_at: Some(l.time_created() as u64).filter(|t| *t > 0),
+                    })
                     .collect();
                 sink(Event::Licenses { count: licenses.len() });
+                self.licenses = licenses.clone();
                 let (conn, tx, sink, me) = (self.conn.clone(), apps_tx.clone(), sink.clone(), self.me);
                 tokio::spawn(async move {
                     match pics::resolve(&conn, &licenses, me).await {

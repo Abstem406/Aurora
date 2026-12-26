@@ -128,6 +128,25 @@ pub fn gradient(painter: &egui::Painter, rect: Rect, a: Color32, b: Color32, hor
     painter.add(mesh);
 }
 
+/// [`gradient`] with rounded corners.
+pub fn gradient_rounded(painter: &egui::Painter, rect: Rect, a: Color32, b: Color32, horizontal: bool, radius: CornerRadius) {
+    if radius == CornerRadius::ZERO {
+        return gradient(painter, rect, a, b, horizontal);
+    }
+    let mut path = Vec::new();
+    egui::epaint::tessellator::path::rounded_rectangle(&mut path, egui::epaint::RoundedRect::new(rect, radius));
+    let mut mesh = egui::Mesh::default();
+    for &p in &path {
+        let k = if horizontal { (p.x - rect.left()) / rect.width() } else { (p.y - rect.top()) / rect.height() };
+        mesh.colored_vertex(p, a.lerp_to_gamma(b, k));
+    }
+    // The outline is convex: a fan from its first point fills it.
+    for i in 1..(path.len() as u32).saturating_sub(1) {
+        mesh.add_triangle(0, i, i + 1);
+    }
+    painter.add(mesh);
+}
+
 /// Fade `rect` from transparent (top) to `color` (bottom), starting at `from` (0..1).
 pub fn fade_down(ui: &Ui, rect: Rect, color: Color32, from: f32) {
     let top = rect.top() + rect.height() * from;
@@ -470,6 +489,62 @@ pub fn paint_cover_crop(ui: &Ui, rect: Rect, url: &str, radius: CornerRadius, cr
 }
 
 /// Draw the first URL that loads, so a missing capsule falls back to another.
+/// Whether a landscape image is being placed into a portrait slot (e.g. a
+/// Steam `460×215` header fallback inside a `2:3` vertical library capsule).
+pub fn is_landscape_in_portrait(tex_size: Vec2, slot_size: Vec2) -> bool {
+    if tex_size.x <= 0.0 || tex_size.y <= 0.0 || slot_size.x <= 0.0 || slot_size.y <= 0.0 {
+        return false;
+    }
+    let tex_aspect = tex_size.x / tex_size.y;
+    let slot_aspect = slot_size.x / slot_size.y;
+    slot_aspect < 0.95 && tex_aspect > 1.15
+}
+
+/// Centered `contain` rectangle for a horizontal fallback image inside a
+/// vertical capsule slot, preserving the image's full aspect ratio without cropping.
+pub fn capsule_fallback_banner_rect(tex_size: Vec2, slot: Rect) -> Rect {
+    if tex_size.x <= 0.0 || tex_size.y <= 0.0 || !slot.is_positive() {
+        return slot;
+    }
+    let scale = (slot.width() / tex_size.x).min(slot.height() / tex_size.y);
+    Align2::CENTER_CENTER.align_size_within_rect(tex_size * scale, slot)
+}
+
+fn paint_capsule_texture(ui: &Ui, rect: Rect, url: &str, texture: egui::load::SizedTexture, radius: CornerRadius) {
+    if !is_landscape_in_portrait(texture.size, rect.size()) {
+        paint_cover_texture(ui, rect, texture, radius, cover_crop(url));
+        return;
+    }
+    // Horizontal fallback (e.g. 460×215 header) inside a vertical capsule:
+    // paint a blurred/darkened cropped backdrop filling the card, then center
+    // the full aspect-preserved banner over it so artwork and title are never cropped.
+    let px = (rect.size() * ui.ctx().pixels_per_point() * 0.5).max(vec2(16.0, 16.0));
+    let mut blur_uri = sized_url(url, px, true);
+    let blurred = if blur_uri != url {
+        blur_uri.push_str(BLUR_SUFFIX);
+        match ui.ctx().try_load_texture(&blur_uri, egui::TextureOptions::LINEAR, egui::load::SizeHint::default()) {
+            Ok(TexturePoll::Ready { texture }) => Some(texture),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(bg) = blurred {
+        paint_cover_texture(ui, rect, bg, radius, None);
+        ui.painter().rect_filled(rect, radius, Color32::from_black_alpha(110));
+    } else {
+        paint_cover_texture(ui, rect, texture, radius, None);
+        ui.painter().rect_filled(rect, radius, Color32::from_black_alpha(155));
+    }
+    let banner = capsule_fallback_banner_rect(texture.size, rect);
+    let band = banner.expand2(vec2(0.0, 3.0)).intersect(rect);
+    ui.painter().rect_filled(band, CornerRadius::ZERO, Color32::from_black_alpha(75));
+    egui::Image::from_texture(texture).paint_at(ui, banner);
+}
+
+/// Draw the first of `urls` that exists, covering `rect`. A later URL is only
+/// fetched once the earlier ones failed for good, not while they're still
+/// loading, so a fallback never competes with the image it stands in for.
 pub fn paint_cover_first(ui: &Ui, rect: Rect, urls: &[&str], radius: CornerRadius) -> bool {
     paint_cover_first_sized(ui, rect, rect.size(), urls, radius)
 }
@@ -489,6 +564,31 @@ pub fn paint_cover_first_sized(
         match load(ui, url, load_size, true) {
             (_, Some(texture)) => {
                 paint_cover_texture(ui, rect, texture, radius, cover_crop(url));
+                return true;
+            }
+            (ImageState::Missing, _) => continue,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Like [`paint_cover_first`], for library capsules: portrait artwork covers
+/// `rect` normally, while a landscape fallback image (such as a `460×215` Steam
+/// header) inside a portrait slot is rendered centered without cropping over a
+/// blurred, darkened backdrop.
+pub fn paint_capsule_first(ui: &Ui, rect: Rect, urls: &[&str], radius: CornerRadius) -> bool {
+    paint_capsule_first_sized(ui, rect, rect.size(), urls, radius)
+}
+
+/// Like [`paint_capsule_first`], but loads the texture at a stable `load_size`
+/// and draws it in `rect`: a hover-lifted tile asks for the same picture every
+/// frame instead of reloading it.
+pub fn paint_capsule_first_sized(ui: &Ui, rect: Rect, load_size: Vec2, urls: &[&str], radius: CornerRadius) -> bool {
+    for url in urls {
+        match load(ui, url, load_size, true) {
+            (_, Some(texture)) => {
+                paint_capsule_texture(ui, rect, url, texture, radius);
                 return true;
             }
             (ImageState::Missing, _) => continue,
@@ -1327,7 +1427,8 @@ pub fn search_sized(ui: &mut Ui, t: &Theme, value: &mut String, hint: &str, widt
     ui.painter().text(rect.left_center() + vec2(15.0, 0.0), Align2::CENTER_CENTER, crate::icons::SEARCH, font(14.0), t.text_faint);
     let clear_w = if value.is_empty() { 0.0 } else { 26.0 };
     let field = Rect::from_min_max(pos2(rect.left() + 30.0, rect.top()), pos2(rect.right() - 12.0 - clear_w, rect.bottom()));
-    let resp = ui.put(
+    // A child, so the narrower field doesn't pull the cursor back inside the box.
+    let resp = ui.new_child(egui::UiBuilder::new().max_rect(field)).put(
         field,
         egui::TextEdit::singleline(value)
             .hint_text(text(hint, 13.5, t.text_faint))
@@ -1414,7 +1515,7 @@ pub fn game_tile(ui: &mut Ui, t: &Theme, url: &str, fallback_url: &str, title: &
     if hover > 0.0 {
         ui.painter().rect_filled(img.translate(vec2(0.0, 8.0 * hover)), r, Color32::from_black_alpha((90.0 * hover) as u8));
     }
-    if !paint_cover_first_sized(ui, img, size, &[url, fallback_url], r) {
+    if !paint_capsule_first_sized(ui, img, size, &[url, fallback_url], r) {
         placeholder(ui, t, img, title, r);
     }
     let p = ui.painter();
@@ -1781,6 +1882,23 @@ pub fn markup_label(ui: &mut Ui, text: &str, size: f32, color: Color32) -> Respo
 mod markup_tests {
 
     #[test]
+    fn search_leaves_the_cursor_after_its_box() {
+        let ctx = egui::Context::default();
+        crate::install_fonts(&ctx);
+        let theme = crate::Theme::aurora();
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.horizontal(|ui| {
+                for mut value in [String::new(), "portal".to_string()] {
+                    let left = ui.cursor().left();
+                    super::search(ui, &theme, &mut value, "Search", 200.0);
+                    assert!(ui.cursor().left() >= left + 200.0);
+                }
+            });
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
     fn animation_decoder_slots_are_bounded_and_reusable() {
         let mut slots: Vec<_> = (0..4).map(|_| super::AnimationDecodeSlot::acquire().unwrap()).collect();
         assert!(super::AnimationDecodeSlot::acquire().is_none());
@@ -1955,6 +2073,73 @@ mod markup_tests {
         assert!(job.sections.iter().any(|s| s.format.color == egui::Color32::from_rgb(0xff, 0xdb, 0xa5)));
         // Brackets that aren't tags stay.
         assert_eq!(super::markup("[x] and [y]", 12.0, egui::Color32::WHITE, 100.0).text, "[x] and [y]");
+    }
+
+    #[test]
+    fn landscape_in_portrait_detection() {
+        // 460x215 Steam header inside a 2:3 vertical capsule triggers fallback layout.
+        assert!(super::is_landscape_in_portrait(egui::vec2(460.0, 215.0), egui::vec2(180.0, 270.0)));
+        // 16:9 image inside a 2:3 vertical capsule triggers fallback layout.
+        assert!(super::is_landscape_in_portrait(egui::vec2(1920.0, 1080.0), egui::vec2(160.0, 240.0)));
+        // Proper 600x900 vertical capsule does not trigger fallback layout.
+        assert!(!super::is_landscape_in_portrait(egui::vec2(600.0, 900.0), egui::vec2(180.0, 270.0)));
+        // Landscape header inside a landscape banner slot covers normally.
+        assert!(!super::is_landscape_in_portrait(egui::vec2(460.0, 215.0), egui::vec2(320.0, 150.0)));
+        // Landscape header inside a square icon covers normally.
+        assert!(!super::is_landscape_in_portrait(egui::vec2(460.0, 215.0), egui::vec2(32.0, 32.0)));
+        // Square custom art inside a vertical capsule covers normally.
+        assert!(!super::is_landscape_in_portrait(egui::vec2(600.0, 600.0), egui::vec2(180.0, 270.0)));
+        // Zero / negative dimensions are handled safely.
+        assert!(!super::is_landscape_in_portrait(egui::vec2(0.0, 215.0), egui::vec2(180.0, 270.0)));
+        assert!(!super::is_landscape_in_portrait(egui::vec2(460.0, 215.0), egui::vec2(180.0, 0.0)));
+    }
+
+    #[test]
+    fn capsule_fallback_banner_rect_preserves_aspect_and_centers() {
+        let slot = egui::Rect::from_min_size(egui::pos2(20.0, 40.0), egui::vec2(180.0, 270.0));
+        let banner = super::capsule_fallback_banner_rect(egui::vec2(460.0, 215.0), slot);
+        assert!((banner.width() - 180.0).abs() < 1e-3);
+        let expected_h = 180.0 * (215.0 / 460.0);
+        assert!((banner.height() - expected_h).abs() < 1e-3);
+        assert!((banner.center().x - slot.center().x).abs() < 1e-3);
+        assert!((banner.center().y - slot.center().y).abs() < 1e-3);
+        assert!(banner.top() > slot.top() && banner.bottom() < slot.bottom());
+    }
+
+    #[test]
+    fn paint_capsule_texture_draws_uncropped_banner_over_backdrop() {
+        let ctx = egui::Context::default();
+        let tex = ctx.load_texture(
+            "header-fallback",
+            egui::ColorImage::filled([460, 215], egui::Color32::from_rgb(0x40, 0x80, 0xc0)),
+            egui::TextureOptions::LINEAR,
+        );
+        let sized = egui::load::SizedTexture::from_handle(&tex);
+        let slot = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(180.0, 270.0));
+        let expected_banner = super::capsule_fallback_banner_rect(sized.size, slot);
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            super::paint_capsule_texture(ui, slot, "file:///tmp/header.jpg", sized, egui::CornerRadius::ZERO);
+        });
+        output.textures_delta.clear();
+        // Expect an uncropped UV (0..1) image draw at the centered banner rect,
+        // plus a cropped cover backdrop draw at the full slot rect.
+        let has_banner = output.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Mesh(mesh) => {
+                let bounds = mesh.calc_bounds();
+                mesh.texture_id == tex.id()
+                    && (bounds.width() - expected_banner.width()).abs() < 1.0
+                    && (bounds.height() - expected_banner.height()).abs() < 1.0
+                    && (bounds.center().y - slot.center().y).abs() < 1.0
+            }
+            egui::Shape::Rect(r) => {
+                r.fill_texture_id() == tex.id()
+                    && (r.rect.width() - expected_banner.width()).abs() < 1.0
+                    && (r.rect.height() - expected_banner.height()).abs() < 1.0
+                    && (r.rect.center().y - slot.center().y).abs() < 1.0
+            }
+            _ => false,
+        });
+        assert!(has_banner, "expected uncropped centered horizontal banner inside vertical capsule");
     }
 }
 
