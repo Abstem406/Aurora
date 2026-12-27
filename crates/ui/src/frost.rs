@@ -16,6 +16,9 @@
 use egui::{Color32, ColorImage, Context, Id, LayerId, Order, Pos2, Rect, TextureHandle, TextureOptions};
 
 const REFRESH: std::time::Duration = std::time::Duration::from_millis(500);
+/// Refresh the clean backdrop occasionally while no menu is open, so it
+/// follows screen changes (sign-in -> library) without screenshotting often.
+const CLEAN_REFRESH: std::time::Duration = std::time::Duration::from_secs(10);
 const TARGET_W: usize = 420;
 
 struct Cache {
@@ -44,23 +47,7 @@ pub fn paint(ctx: &Context, enabled: bool) {
         return;
     }
 
-    let mut rects = Vec::new();
-    for layer in ctx.memory(|m| m.areas().visible_layer_ids()) {
-        if layer.order != Order::Foreground {
-            continue;
-        }
-        let Some(resp) = ctx.read_response(layer.id) else { continue };
-        let rect = resp.rect.intersect(content);
-        if !rect.is_positive() || !rect.is_finite() {
-            continue;
-        }
-        // Full-screen lightboxes are not menus; painting an opaque copy of the
-        // framebuffer there caused the old black modal background.
-        if rect.width() >= content.width() * 0.9 && rect.height() >= content.height() * 0.9 {
-            continue;
-        }
-        rects.push(rect.expand(1.0).intersect(content));
-    }
+    let rects = popup_rects(ctx, content);
 
     if rects.is_empty() {
         // Capture a clean frame (no menu in it) right after a menu closes or
@@ -68,7 +55,8 @@ pub fn paint(ctx: &Context, enabled: bool) {
         // of screenshotting the popups themselves every half second.
         let should_capture = {
             let mut cache = CACHE.lock().unwrap();
-            if cache.had_popup || cache.texture.is_none() {
+            let old = cache.last_request.is_none_or(|t| t.elapsed() >= CLEAN_REFRESH);
+            if cache.had_popup || cache.texture.is_none() || old {
                 cache.had_popup = false;
                 true
             } else {
@@ -82,20 +70,38 @@ pub fn paint(ctx: &Context, enabled: bool) {
     }
     CACHE.lock().unwrap().had_popup = true;
 
-    let (texture, captures) = {
-        let cache = CACHE.lock().unwrap();
-        (cache.texture.clone(), cache.captures)
-    };
-    // The first capture can be an early/opaque frame; wait for the second.
-    if captures < 2 {
-        return;
-    }
+    let texture = CACHE.lock().unwrap().texture.clone();
     let Some(texture) = texture else { return };
     let painter = ctx.layer_painter(LayerId::new(Order::Middle, Id::unique("aurora-frost")));
     let radius = ctx.global_style().visuals.window_corner_radius.nw as f32;
     for rect in rects {
         paint_rounded(&painter, texture.id(), content, rect, radius);
     }
+}
+
+/// Foreground popup areas (menus, combos) that should get a frosted backdrop,
+/// skipping full-screen lightboxes.
+fn popup_rects(ctx: &Context, content: Rect) -> Vec<Rect> {
+    let mut rects = Vec::new();
+    for layer in ctx.memory(|m| m.areas().visible_layer_ids()) {
+        if layer.order != Order::Foreground {
+            continue;
+        }
+        // Popup menus are egui Areas: their rect lives in the areas memory
+        // (the area's response id is `id.with("move")`, not the layer id).
+        let Some(area) = ctx.memory(|m| m.area_rect(layer.id)) else { continue };
+        let rect = area.intersect(content);
+        if !rect.is_positive() || !rect.is_finite() {
+            continue;
+        }
+        // Full-screen lightboxes are not menus; painting an opaque copy of the
+        // framebuffer there caused the old black modal background.
+        if rect.width() >= content.width() * 0.9 && rect.height() >= content.height() * 0.9 {
+            continue;
+        }
+        rects.push(rect.expand(1.0).intersect(content));
+    }
+    rects
 }
 
 fn request_capture(ctx: &Context) {
@@ -245,5 +251,33 @@ fn blur(pixels: &mut [Color32], w: usize, h: usize, radius: i32) {
             }
             pixels[y * w + x] = Color32::from_rgba_premultiplied((rr / n) as u8, (gg / n) as u8, (bb / n) as u8, (aa / n) as u8);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_foreground_popup_areas() {
+        let ctx = Context::default();
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))), ..Default::default() }, |ui| {
+            let ctx = ui.ctx().clone();
+            ui.label("content");
+            let menu = Rect::from_min_size(Pos2::new(200.0, 150.0), egui::vec2(180.0, 220.0));
+            egui::Area::new(Id::unique("test-menu"))
+                .order(Order::Foreground)
+                .fixed_pos(menu.min)
+                .show(&ctx, |ui| {
+                    ui.set_min_size(menu.size());
+                    ui.label("menu");
+                });
+            let content = ctx.content_rect();
+            let rects = popup_rects(&ctx, content);
+            assert_eq!(rects.len(), 1, "{rects:?}");
+            assert!((rects[0].width() - 182.0).abs() < 2.0, "{:?}", rects[0]);
+        });
+        output.textures_delta.clear();
     }
 }
