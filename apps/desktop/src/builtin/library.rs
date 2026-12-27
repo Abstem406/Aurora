@@ -203,6 +203,28 @@ enum GridCell {
 static CUSTOM_FINISHED: std::sync::LazyLock<Mutex<Vec<(AppId, u64)>>> =
     std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
 
+/// Running non-Steam launches: Aurora id -> (process id, when it started).
+/// A process id of 0 means the program was started through the shell and its
+/// exit can't be observed (busy for a few seconds only).
+static CUSTOM_RUNNING: std::sync::LazyLock<Mutex<HashMap<AppId, (u32, std::time::Instant)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Whether a non-Steam shortcut is starting or running, and since when.
+pub(crate) fn custom_running_state(key: AppId) -> Option<(u32, std::time::Instant)> {
+    CUSTOM_RUNNING.lock().ok().and_then(|m| m.get(&key).copied())
+}
+
+fn custom_finish(key: AppId, seconds: u64) {
+    if let Ok(mut running) = CUSTOM_RUNNING.lock() {
+        running.remove(&key);
+    }
+    if seconds > 0
+        && let Ok(mut done) = CUSTOM_FINISHED.lock()
+    {
+        done.push((key, seconds));
+    }
+}
+
 /// What a game's page shows below the DLC strip.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 enum GameContent {
@@ -905,6 +927,11 @@ impl Extension for Library {
             }
             self.auto_imported_shortcuts = true;
         }
+        // Shell-launched shortcuts (no process to wait for) only claim to be
+        // running for a few seconds, enough for the button to show feedback.
+        if let Ok(mut running) = CUSTOM_RUNNING.lock() {
+            running.retain(|_, (pid, at)| *pid != 0 || at.elapsed() < std::time::Duration::from_secs(3));
+        }
         // Sessions of non-Steam games that just ended: add their time to the
         // shortcut's Hours played (kept with it, so offline mode shows it).
         let finished: Vec<(AppId, u64)> = CUSTOM_FINISHED.lock().map(|mut done| std::mem::take(&mut *done)).unwrap_or_default();
@@ -968,16 +995,19 @@ impl Library {
             .collect()
     }
 
-    /// Launch a non-Steam shortcut. A short cooldown prevents a repeated
-    /// controller/key press from starting several copies at once.
+    /// Launch a non-Steam shortcut. A running session (or a short cooldown)
+    /// prevents a repeated controller/key press from starting several copies.
     pub(crate) fn play_custom(&mut self, ctx: &mut Ctx, index: usize) -> bool {
+        let Some(game) = self.custom.get(index).cloned() else { return false };
+        let key = client::non_steam_id(&game.exe, game.steam_app_id);
         let now = std::time::Instant::now();
-        if self.custom_launch_at.is_some_and(|at| now.duration_since(at).as_secs_f32() < 8.0) {
+        if custom_running_state(key).is_some() {
             return false;
         }
-        let Some(game) = self.custom.get(index).cloned() else { return false };
+        if self.custom_launch_at.is_some_and(|at| now.duration_since(at).as_secs_f32() < 2.0) {
+            return false;
+        }
         self.custom_launch_at = Some(now);
-        let key = client::non_steam_id(&game.exe, game.steam_app_id);
         let started = std::time::Instant::now();
         // Attach Aurora's in-game overlay, like a Steam game gets (Linux).
         #[cfg(not(windows))]
@@ -993,21 +1023,23 @@ impl Library {
         let game_name = game.name.clone();
         match client::spawn_non_steam_with_overlay(&game.exe, &game.args, game.steam_app_id, client::app_proton(key).as_deref(), overlay.as_ref().map(|(p, t)| (*p, t.as_str()))) {
             Ok(Some(mut child)) => {
+                let pid = child.id();
+                if let Ok(mut running) = CUSTOM_RUNNING.lock() {
+                    running.insert(key, (pid, started));
+                }
                 // Record the session for the shortcut's Hours played once the
                 // game exits (tick adds it back on the UI thread).
                 std::thread::spawn(move || {
                     let _ = child.wait();
-                    let seconds = started.elapsed().as_secs();
-                    if seconds > 0
-                        && let Ok(mut done) = CUSTOM_FINISHED.lock()
-                    {
-                        done.push((key, seconds));
-                    }
+                    custom_finish(key, started.elapsed().as_secs());
                 });
                 ctx.act(Action::CustomGameStarted { app_id: key, dir: game_dir.clone(), name: game_name.clone(), art: art.clone() });
                 true
             }
             Ok(None) => {
+                if let Ok(mut running) = CUSTOM_RUNNING.lock() {
+                    running.insert(key, (0, started));
+                }
                 ctx.act(Action::CustomGameStarted { app_id: key, dir: game_dir.clone(), name: game_name.clone(), art: art.clone() });
                 true
             }
@@ -1016,6 +1048,36 @@ impl Library {
                 false
             }
         }
+    }
+
+    /// Stop a running non-Steam shortcut (the button and the context menu
+    /// call this while it is starting or running).
+    pub(crate) fn stop_custom(&mut self, ctx: &mut Ctx, index: usize) {
+        let Some(game) = self.custom.get(index).cloned() else { return };
+        let key = client::non_steam_id(&game.exe, game.steam_app_id);
+        let Some((pid, _)) = custom_running_state(key) else { return };
+        if pid == 0 {
+            if let Ok(mut running) = CUSTOM_RUNNING.lock() {
+                running.remove(&key);
+            }
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        // SAFETY: kill(2) with a process group we created (spawn uses
+        // process_group(0)); a dead pid is simply ESRCH.
+        unsafe {
+            let _ = libc::kill(-(pid as i32), libc::SIGTERM);
+            let _ = libc::kill(pid as i32, libc::SIGTERM);
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).spawn();
+        }
+        if let Ok(mut running) = CUSTOM_RUNNING.lock() {
+            running.remove(&key);
+        }
+        let _ = ctx;
+        self.custom_launch_at = None;
     }
 
     /// Act on a link request once the library knows the game.
@@ -1392,7 +1454,7 @@ impl Library {
                     ui.close();
                 }
             };
-            item(ui, icons::PLAY, t!("Play"), CustomMenuAct::Play);
+            item(ui, icons::PLAY, if custom_running_state(key).is_some() { t!("Stop") } else { t!("Play") }, CustomMenuAct::Play);
             w::menu_separator(ui, t);
             item(ui, icons::STAR, if fav { t!("Remove from favorites") } else { t!("Add to favorites") }, CustomMenuAct::Favorite);
             item(ui, icons::SLIDERS, t!("Properties…"), CustomMenuAct::Properties);
@@ -1417,7 +1479,11 @@ impl Library {
         let key = client::non_steam_id(&game.exe, game.steam_app_id);
         match act {
             CustomMenuAct::Play => {
-                self.play_custom(ctx, index);
+                if custom_running_state(key).is_some() {
+                    self.stop_custom(ctx, index);
+                } else {
+                    self.play_custom(ctx, index);
+                }
             }
             CustomMenuAct::Favorite => {
                 if !self.favorites.remove(&key) {
@@ -2913,7 +2979,22 @@ impl Library {
             egui::Frame::new().fill(t.chrome).corner_radius(t.corner()).inner_margin(Margin::symmetric(20, 14)).outer_margin(Margin::symmetric(24, 0)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    if w::button(ui, t, Some(icons::PLAY), t!("Play"), w::Kind::Play, w::Size::Lg).clicked() {
+                    // Like a Steam game: Play → Launching… (spinner) → Stop
+                    // while the shortcut is running. The same state guards
+                    // against starting a second copy.
+                    if let Some((_, started)) = custom_running_state(key) {
+                        let launching = started.elapsed() < std::time::Duration::from_secs(3);
+                        let (icon, label) = if launching { (icons::X, t!("Launching…")) } else { (icons::X, t!("Stop")) };
+                        let b = w::button(ui, t, Some(icon), label, w::Kind::Danger, w::Size::Lg);
+                        let b = if launching { b.on_hover_text(t!("Cancel")) } else { b.on_hover_text(t!("Close the game")) };
+                        if b.clicked() {
+                            self.stop_custom(ctx, i);
+                        }
+                        if launching {
+                            ui.add(egui::Spinner::new().color(t.accent));
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                        }
+                    } else if w::button(ui, t, Some(icons::PLAY), t!("Play"), w::Kind::Play, w::Size::Lg).clicked() {
                         // Windows programs run with Proton on Linux; shortcuts and
                         // admin-only programs go through the shell on Windows.
                         self.play_custom(ctx, i);
@@ -5551,9 +5632,11 @@ fn home_button(ui: &mut Ui, t: &Theme, selected: bool, width: f32) -> egui::Resp
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// App types the library shows by default. Unknown types count as games.
+/// App types the library shows by default: games, demos and the programs
+/// (applications/software) installed through Steam. Unknown types count as
+/// games; tools, SDKs and soundtracks stay behind the filters.
 fn is_game_kind(kind: &str) -> bool {
-    matches!(kind, "game" | "demo" | "")
+    matches!(kind, "game" | "demo" | "" | "application" | "software")
 }
 
 /// Linux: "Compatibility" in a game's Manage menu, like Steam's Properties >

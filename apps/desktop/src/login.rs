@@ -188,7 +188,14 @@ fn language(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
 /// A simple top-to-bottom gradient: a hint of the accent color fading into
 /// the background.
 fn background(ui: &Ui, t: &Theme, rect: Rect, round: egui::CornerRadius) {
-    w::gradient_rounded(ui.painter(), rect, w::mix(t.bg, t.accent, 0.16), t.bg, false, round);
+    // A glass theme leaves the panels to the tinted window; mixing the accent
+    // colour into it gave the translucent sign-in window a blue cast.
+    let top = if t.bg.a() < 255 || t.chrome.a() < 255 {
+        w::mix(t.bg, t.raised, 0.2)
+    } else {
+        w::mix(t.bg, t.accent, 0.16)
+    };
+    w::gradient_rounded(ui.painter(), rect, top, t.bg, false, round);
 }
 
 /// Small splash while a saved account signs in.
