@@ -189,14 +189,34 @@ fn downscale(src: &ColorImage) -> ColorImage {
             }
             let n = n.max(1);
             let (r, g, b, a) = (r / n, g / n, b / n, a / n);
-            // Transparent glass stays clear (the compositor blur shows through);
-            // opaque content gets the frost.
-            let out_a = (((a.saturating_sub(110)) * 255) / 145).min(255);
+            // Keep opaque artwork (alpha path) and light UI details such as
+            // text/icons, whose coverage gets averaged down here: their
+            // premultiplied brightness still carries their shape. Dark
+            // translucent panel tint has no light, so the glass stays clear
+            // and the compositor-blurred wallpaper shows through.
+            let light = r.max(g).max(b);
+            let effective = a.max(light.saturating_mul(4).min(255));
+            let out_a = (((effective.saturating_sub(80)) * 255) / 175).min(255);
             let scale = |c: u32| (c * out_a / a.max(1)).min(out_a) as u8;
             pixels.push(Color32::from_rgba_premultiplied(scale(r), scale(g), scale(b), out_a as u8));
         }
     }
     blur(&mut pixels, w, h, 2);
+    // Blurring spreads thin light details (text strokes, icons) so their
+    // coverage drops. Restore it: the frosted copy has to be opaque enough
+    // there to replace the sharp original underneath the menu, while keeping
+    // its blurred edge and colour.
+    for p in &mut pixels {
+        let a = p.a();
+        if a == 0 {
+            continue;
+        }
+        let new_a = a.saturating_mul(5).min(255) as u32;
+        let r = (p.r() as u32 * new_a / a as u32).min(new_a) as u8;
+        let g = (p.g() as u32 * new_a / a as u32).min(new_a) as u8;
+        let b = (p.b() as u32 * new_a / a as u32).min(new_a) as u8;
+        *p = Color32::from_rgba_premultiplied(r, g, b, new_a as u8);
+    }
     ColorImage::new([w, h], pixels)
 }
 
@@ -279,6 +299,23 @@ fn blur(pixels: &mut [Color32], w: usize, h: usize, radius: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downscale_keeps_faint_text_and_drops_dark_glass_tint() {
+        // 40x40 image: dark translucent panel tint (black alpha 60) with a
+        // thin bright text stroke (white alpha 120) far to the right.
+        let size = [40usize, 40];
+        let mut pixels = vec![Color32::from_rgba_premultiplied(0, 0, 0, 60); 40 * 40];
+        for y in 0..40 {
+            for x in 35..37 {
+                pixels[y * 40 + x] = Color32::from_rgba_premultiplied(120, 120, 120, 120);
+            }
+        }
+        let small = downscale(&ColorImage::new(size, pixels));
+        let a_at = |x: usize| small.pixels[20 * 40 + x].a();
+        assert_eq!(a_at(5), 0, "plain dark glass must stay clear");
+        assert!(a_at(36) > 150, "faint white text must stay opaque, got {}", a_at(36));
+    }
 
     #[test]
     fn finds_foreground_popup_areas() {
