@@ -14,6 +14,7 @@
 //! are deliberately skipped.
 
 use egui::{Color32, ColorImage, Context, Id, LayerId, Order, Pos2, Rect, TextureHandle, TextureOptions};
+use std::collections::BTreeMap;
 
 const REFRESH: std::time::Duration = std::time::Duration::from_millis(250);
 /// Refresh the clean backdrop occasionally while no menu is open, so it
@@ -22,10 +23,14 @@ const CLEAN_REFRESH: std::time::Duration = std::time::Duration::from_secs(5);
 const TARGET_W: usize = 420;
 
 struct Cache {
-    texture: Option<TextureHandle>,
+    /// Blurred copies by popup depth: 0 is the clean window, 1 includes the
+    /// lowest menu, 2 the two lowest, and so on. A menu is painted with the
+    /// copy that has exactly the menus below it, so a submenu overlapping its
+    /// parent blurs the parent menu instead of the original background.
+    textures: BTreeMap<usize, TextureHandle>,
     pending: bool,
+    pending_depth: Option<usize>,
     last_request: Option<std::time::Instant>,
-    captures: u32,
     /// A popup was on screen last frame, so the next clean frame should be
     /// captured for the next time one opens.
     had_popup: bool,
@@ -34,8 +39,14 @@ struct Cache {
     dirty: bool,
 }
 
-static CACHE: std::sync::Mutex<Cache> =
-    std::sync::Mutex::new(Cache { texture: None, pending: false, last_request: None, captures: 0, had_popup: false, dirty: true });
+static CACHE: std::sync::Mutex<Cache> = std::sync::Mutex::new(Cache {
+    textures: BTreeMap::new(),
+    pending: false,
+    pending_depth: None,
+    last_request: None,
+    had_popup: false,
+    dirty: true,
+});
 
 /// Kept for callers; menus no longer need a frame-wide modal notice.
 pub fn note_modal(_ctx: &Context) {}
@@ -48,7 +59,7 @@ pub fn invalidate() {
     }
 }
 
-/// Paint the frosted backdrop under in-window popups, or keep the copy fresh.
+/// Paint the frosted backdrop under in-window popups, or keep the copies fresh.
 pub fn paint(ctx: &Context, enabled: bool) {
     if !enabled {
         return;
@@ -62,13 +73,16 @@ pub fn paint(ctx: &Context, enabled: bool) {
 
     if rects.is_empty() {
         // Capture a clean frame (no menu in it) right after a menu closes or
-        // on startup; while popups stay open, keep the last clean copy instead
-        // of screenshotting the popups themselves every half second.
+        // on startup; while popups stay open, keep the last copies instead of
+        // screenshotting the popups themselves every frame.
         let should_capture = {
             let mut cache = CACHE.lock().unwrap();
             let old = cache.last_request.is_none_or(|t| t.elapsed() >= CLEAN_REFRESH);
-            if cache.had_popup || cache.texture.is_none() || old || cache.dirty {
+            if cache.had_popup {
                 cache.had_popup = false;
+                cache.textures.retain(|k, _| *k == 0);
+            }
+            if !cache.textures.contains_key(&0) || old || cache.dirty {
                 cache.dirty = false;
                 true
             } else {
@@ -76,18 +90,36 @@ pub fn paint(ctx: &Context, enabled: bool) {
             }
         };
         if should_capture {
-            request_capture(ctx);
+            request_capture(ctx, 0);
         }
         return;
     }
-    CACHE.lock().unwrap().had_popup = true;
 
-    let texture = CACHE.lock().unwrap().texture.clone();
-    let Some(texture) = texture else { return };
+    let depth = rects.len();
+    let (layers, need_capture) = {
+        let mut cache = CACHE.lock().unwrap();
+        cache.had_popup = true;
+        // We need a copy including the current menus for a future submenu.
+        let need_capture = !cache.pending && !cache.textures.contains_key(&depth);
+        let mut layers = Vec::with_capacity(rects.len());
+        for i in 0..rects.len() {
+            if let Some((_, texture)) = cache.textures.range(..=i).next_back() {
+                layers.push(texture.id());
+            } else {
+                break;
+            }
+        }
+        (layers, need_capture)
+    };
+    if need_capture {
+        request_capture(ctx, depth);
+    }
+    let Some(&base) = layers.first() else { return };
     let painter = ctx.layer_painter(LayerId::new(Order::Middle, Id::unique("aurora-frost")));
     let radius = ctx.global_style().visuals.window_corner_radius.nw as f32;
-    for rect in rects {
-        paint_rounded(&painter, texture.id(), content, rect, radius);
+    for (i, rect) in rects.iter().enumerate() {
+        let texture = layers.get(i).copied().unwrap_or(base);
+        paint_rounded(&painter, texture, content, *rect, radius);
     }
 }
 
@@ -95,10 +127,13 @@ pub fn paint(ctx: &Context, enabled: bool) {
 /// skipping full-screen lightboxes.
 fn popup_rects(ctx: &Context, content: Rect) -> Vec<Rect> {
     let mut rects = Vec::new();
-    for layer in ctx.memory(|m| m.areas().visible_layer_ids()) {
-        if layer.order != Order::Foreground {
-            continue;
-        }
+    // Back to front, like egui paints them: a submenu comes after its parent.
+    let layers: Vec<LayerId> = ctx.memory(|m| {
+        m.layer_ids()
+            .filter(|layer| layer.order == Order::Foreground && m.areas().is_visible(layer))
+            .collect()
+    });
+    for layer in layers {
         // Popup menus are egui Areas: their rect lives in the areas memory
         // (the area's response id is `id.with("move")`, not the layer id).
         // Not popups: the window's invisible resize handles and transient
@@ -125,13 +160,19 @@ fn popup_rects(ctx: &Context, content: Rect) -> Vec<Rect> {
     rects
 }
 
-fn request_capture(ctx: &Context) {
+fn request_capture(ctx: &Context, depth: usize) {
     let mut cache = CACHE.lock().unwrap();
-    let stale = cache.last_request.is_none_or(|t| t.elapsed() >= REFRESH);
-    if cache.pending || !stale {
+    if cache.pending {
         return;
     }
+    if depth == 0 {
+        let stale = cache.last_request.is_none_or(|t| t.elapsed() >= REFRESH);
+        if !stale {
+            return;
+        }
+    }
     cache.pending = true;
+    cache.pending_depth = Some(depth);
     cache.last_request = Some(std::time::Instant::now());
     drop(cache);
 
@@ -148,13 +189,17 @@ fn request_capture(ctx: &Context) {
             .count();
         let mut cache = CACHE.lock().unwrap();
         cache.pending = false;
+        cache.pending_depth = None;
         if colored < 8 {
             return;
         }
         let small = downscale(&image);
-        let texture = ctx.load_texture("aurora-frost", small, TextureOptions::LINEAR);
-        cache.texture = Some(texture);
-        cache.captures = cache.captures.saturating_add(1);
+        let name = format!("aurora-frost-{depth}");
+        let texture = ctx.load_texture(&name, small, TextureOptions::LINEAR);
+        if depth == 0 {
+            cache.textures.retain(|k, _| *k == 0);
+        }
+        cache.textures.insert(depth, texture);
         ctx.request_repaint();
     });
 }
