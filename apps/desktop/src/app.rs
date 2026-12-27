@@ -1896,7 +1896,9 @@ impl eframe::App for SteamApp {
             }
             crate::chrome::border(&ctx, &self.prefs.theme);
         }
-
+        // Frost the app content behind context menus, popups and dialogs (the
+        // compositor blur only reaches the desktop behind the window).
+        ui::frost::paint(&ctx, self.prefs.window_blur);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

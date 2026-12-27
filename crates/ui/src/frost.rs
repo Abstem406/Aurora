@@ -23,10 +23,13 @@ struct Cache {
     pending: bool,
     last_request: Option<std::time::Instant>,
     captures: u32,
+    /// A popup was on screen last frame, so the next clean frame should be
+    /// captured for the next time one opens.
+    had_popup: bool,
 }
 
 static CACHE: std::sync::Mutex<Cache> =
-    std::sync::Mutex::new(Cache { texture: None, pending: false, last_request: None, captures: 0 });
+    std::sync::Mutex::new(Cache { texture: None, pending: false, last_request: None, captures: 0, had_popup: false });
 
 /// Kept for callers; menus no longer need a frame-wide modal notice.
 pub fn note_modal(_ctx: &Context) {}
@@ -60,9 +63,24 @@ pub fn paint(ctx: &Context, enabled: bool) {
     }
 
     if rects.is_empty() {
-        request_capture(ctx);
+        // Capture a clean frame (no menu in it) right after a menu closes or
+        // on startup; while popups stay open, keep the last clean copy instead
+        // of screenshotting the popups themselves every half second.
+        let should_capture = {
+            let mut cache = CACHE.lock().unwrap();
+            if cache.had_popup || cache.texture.is_none() {
+                cache.had_popup = false;
+                true
+            } else {
+                false
+            }
+        };
+        if should_capture {
+            request_capture(ctx);
+        }
         return;
     }
+    CACHE.lock().unwrap().had_popup = true;
 
     let (texture, captures) = {
         let cache = CACHE.lock().unwrap();
