@@ -3629,11 +3629,16 @@ impl Online {
                 tracing::info!("game {app_id} (pid {pid}) connected to Aurora's steamclient (offline)");
                 mark_swap_loaded(token);
                 let mut session = self.ipc_session(app_id);
-                session.stats = offline::offline_view(&offline::load_stats(me, app_id));
+                session.stats = offline::local_stats(self.steam_root.as_deref(), me, app_id, &session.game_language);
                 let _ = reply.send(Reply::Hello(Box::new(session)));
             }
             Request::UserStats { steam_id } if self.link != Link::Online => {
-                let result = if steam_id == me { offline::offline_view(&offline::load_stats(me, app_id)).ok_or_else(|| "offline".to_string()) } else { Err("offline".into()) };
+                let language = self.ipc_session(app_id).game_language;
+                let result = if steam_id == me {
+                    offline::local_stats(self.steam_root.as_deref(), me, app_id, &language).ok_or_else(|| "offline".to_string())
+                } else {
+                    Err("offline".into())
+                };
                 let _ = reply.send(Reply::Stats { result });
             }
             Request::StoreStats { stats, crc, reset } if self.link != Link::Online => {
@@ -3647,6 +3652,7 @@ impl Online {
                 mark_swap_loaded(token);
                 let session = self.ipc_session(app_id);
                 let language = session.game_language.clone();
+                let steam_root = self.steam_root.clone();
                 tokio::spawn(async move {
                     let mut session = session;
                     let badges = async {
@@ -3669,7 +3675,7 @@ impl Online {
                         }
                         Err(e) => {
                             tracing::info!("no stats for {app_id}: {e}");
-                            session.stats = offline::offline_view(&cached);
+                            session.stats = offline::local_stats(steam_root.as_deref(), me, app_id, &language);
                         }
                     }
                     session.level = level.unwrap_or(0);
@@ -3678,8 +3684,13 @@ impl Online {
             }
             Request::UserStats { steam_id } => {
                 let language = self.ipc_session(app_id).game_language;
+                let steam_root = self.steam_root.clone();
                 tokio::spawn(async move {
-                    let result = crate::ipc::user_stats(&conn, app_id, steam_id, &language).await;
+                    let result = match crate::ipc::user_stats(&conn, app_id, steam_id, &language).await {
+                        Ok(s) => Ok(s),
+                        Err(e) if steam_id == me => offline::local_stats(steam_root.as_deref(), me, app_id, &language).ok_or(e),
+                        Err(e) => Err(e),
+                    };
                     let _ = reply.send(Reply::Stats { result });
                 });
             }

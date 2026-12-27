@@ -206,9 +206,8 @@ pub fn store_offline(steam_id: SteamId, app_id: AppId, values: &[(u32, u32)], re
     save_stats(steam_id, app_id, &g);
 }
 
-/// Cached stats with offline changes applied, for a game starting offline.
-pub fn offline_view(g: &GameStats) -> Option<Stats> {
-    let mut s = g.stats.clone()?;
+/// Offline stat/achievement changes on top of an existing stats snapshot.
+pub fn apply_pending(s: &mut Stats, g: &GameStats) {
     if g.reset {
         for st in &mut s.stats {
             st.value = st.default;
@@ -232,7 +231,78 @@ pub fn offline_view(g: &GameStats) -> Option<Stats> {
             a.unlocked = on;
         }
     }
+}
+
+/// Cached stats with offline changes applied, for a game starting offline.
+pub fn offline_view(g: &GameStats) -> Option<Stats> {
+    let mut s = g.stats.clone()?;
+    apply_pending(&mut s, g);
     Some(s)
+}
+
+/// Steam's own local copy of a game's stats schema and cached values
+/// (`appcache/stats/UserGameStatsSchema_<app>.bin` and
+/// `UserGameStats_<account>_<app>.bin`). Official Steam keeps these on disk,
+/// so games still know every stat and achievement name before Steam or
+/// Aurora has fetched them for this account.
+pub fn appcache_stats(steam_root: &Path, account_id: u32, app_id: AppId, language: &str) -> Option<Stats> {
+    let dir = steam_root.join("appcache").join("stats");
+    let bytes = std::fs::read(dir.join(format!("UserGameStatsSchema_{app_id}.bin"))).ok()?;
+    let schema = vdf::binary::parse(&bytes).ok()?;
+    let mut stats = crate::ipc::parse_schema(&schema, app_id, language);
+    if stats.stats.is_empty() && stats.achievements.is_empty() {
+        return None;
+    }
+    if account_id != 0 {
+        if let Ok(bytes) = std::fs::read(dir.join(format!("UserGameStats_{account_id}_{app_id}.bin"))) {
+            if let Ok(cache) = vdf::binary::parse(&bytes) {
+                apply_steam_cache(&mut stats, &cache);
+            }
+        }
+    }
+    Some(stats)
+}
+
+/// Values from Steam's `UserGameStats_<account>_<app>.bin`: inside `cache`,
+/// each stat id holds `data` (raw bits; for an achievement block, one bit
+/// per achievement) and achievement blocks also hold `AchievementTimes`
+/// keyed by bit number.
+fn apply_steam_cache(stats: &mut Stats, obj: &vdf::Obj) {
+    let Some(cache) = obj.obj("cache") else { return };
+    if let Some(crc) = cache.str("crc").and_then(|s| s.parse::<u32>().ok()) {
+        stats.crc = crc;
+    }
+    for (key, value) in cache.iter() {
+        let Ok(id) = key.parse::<u32>() else { continue };
+        let Some(entry) = value.as_obj() else { continue };
+        let data = entry.str("data").and_then(|s| s.parse::<u32>().ok());
+        if let Some(v) = data {
+            if let Some(s) = stats.stats.iter_mut().find(|s| s.id == id) {
+                s.value = v;
+            }
+        }
+        let times = entry.obj("AchievementTimes");
+        for a in stats.achievements.iter_mut().filter(|a| a.block == id) {
+            let bit_set = data.is_some_and(|bits| a.bit < 32 && ((bits >> a.bit) & 1 == 1));
+            let time = times.and_then(|t| t.str(&a.bit.to_string())).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            a.unlocked = bit_set || time != 0;
+            a.unlock_time = if a.unlocked { time } else { 0 };
+        }
+    }
+}
+
+/// Stats for a game while it runs on Aurora's steamclient and Steam can't be
+/// asked (offline, or the request failed): Aurora's own cache with offline
+/// changes, else Steam's local appcache schema and values (with any offline
+/// changes on top).
+pub fn local_stats(steam_root: Option<&Path>, steam_id: SteamId, app_id: AppId, language: &str) -> Option<Stats> {
+    let cached = load_stats(steam_id, app_id);
+    if let Some(s) = offline_view(&cached) {
+        return Some(s);
+    }
+    let mut stats = appcache_stats(steam_root?, model::account_id(steam_id), app_id, language)?;
+    apply_pending(&mut stats, &cached);
+    Some(stats)
 }
 
 /// Every game with stats waiting to be sent.
@@ -309,5 +379,67 @@ mod tests {
         assert_eq!(v.stats[0].value, 5);
         assert!(v.achievements[0].unlocked);
         assert!(offline_view(&GameStats::default()).is_none());
+    }
+
+    /// Binary KeyValues writer for appcache fixtures (all leaves as strings).
+    fn bin_kv(obj: &vdf::Obj, out: &mut Vec<u8>) {
+        for (k, v) in obj.iter() {
+            match v {
+                vdf::Value::Obj(o) => {
+                    out.push(0);
+                    out.extend_from_slice(k.as_bytes());
+                    out.push(0);
+                    bin_kv(o, out);
+                }
+                vdf::Value::Str(s) => {
+                    out.push(1);
+                    out.extend_from_slice(k.as_bytes());
+                    out.push(0);
+                    out.extend_from_slice(s.as_bytes());
+                    out.push(0);
+                }
+            }
+        }
+        out.push(8);
+    }
+
+    #[test]
+    fn appcache_stats_reads_schema_and_user_values() {
+        let root = std::env::temp_dir().join(format!("sir-offline-appcache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("appcache").join("stats");
+        std::fs::create_dir_all(&dir).unwrap();
+        let schema = r#""480" { "stats" {
+            "1" { "type" "4" "id" "1" "bits" {
+                "0" { "name" "ACH_ONE" "bit" "0" "display" { "name" { "english" "First" "spanish" "Primero" } "desc" { "english" "Do it." } "hidden" "0" "icon" "a.jpg" "icon_gray" "b.jpg" } }
+                "3" { "name" "ACH_FOUR" "bit" "3" "display" { "name" { "english" "Fourth" } "desc" { "english" "Do more." } } } } }
+        } }"#;
+        let mut bin = Vec::new();
+        bin_kv(&vdf::parse(schema).unwrap(), &mut bin);
+        std::fs::write(dir.join("UserGameStatsSchema_480.bin"), &bin).unwrap();
+
+        // Schema only: names exist even before any values were cached.
+        let s = appcache_stats(&root, 1, 480, "spanish").unwrap();
+        assert_eq!(s.achievements.len(), 2);
+        assert_eq!(s.achievements[0].name, "ACH_ONE");
+        assert_eq!(s.achievements[0].display_name, "Primero");
+        assert!(!s.achievements[0].unlocked);
+
+        // Steam's user cache adds values, unlock bits and times.
+        let cache = r#""cache" { "crc" "123" "PendingChanges" "0" "1" { "data" "9" "AchievementTimes" { "0" "1700000000" } } }"#;
+        let mut bin = Vec::new();
+        bin_kv(&vdf::parse(cache).unwrap(), &mut bin);
+        std::fs::write(dir.join("UserGameStats_1_480.bin"), &bin).unwrap();
+        let s = appcache_stats(&root, 1, 480, "english").unwrap();
+        assert_eq!(s.crc, 123);
+        let block = s.stats.iter().find(|s| s.id == 1).unwrap();
+        assert_eq!(block.value, 9);
+        assert!(s.achievements[0].unlocked);
+        assert_eq!(s.achievements[0].unlock_time, 1700000000);
+        assert!(s.achievements[1].unlocked);
+        assert_eq!(s.achievements[1].unlock_time, 0);
+
+        assert!(appcache_stats(&root, 1, 999, "english").is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

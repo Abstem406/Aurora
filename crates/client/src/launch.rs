@@ -85,6 +85,12 @@ pub(crate) fn mode_with_host(app: &OwnedApp, install_dir: &Path, controller: u8,
         }
         return match linux::plan(app, install_dir) {
             Ok(p) if linux::client_dll(&p, install_dir).is_some() => LaunchMode::Aurora,
+            // Native games have no Aurora steamclient (that is a Windows DLL).
+            // A game that ships Steamworks needs a running Steam for its saves
+            // and stats (Blasphemous crashes at the title screen without one),
+            // so start it through the official client, which can also start
+            // offline for an account it remembers.
+            Ok(p) if !p.uses_proton() && linux::uses_steam_api(install_dir) => LaunchMode::OfficialSteam { anti_cheat: "Steam for Linux".into() },
             Ok(p) => LaunchMode::NoSteam { reason: p.describe() },
             Err(_) => LaunchMode::OfficialSteam { anti_cheat: "Steam for Linux".into() },
         };
@@ -2263,11 +2269,6 @@ fn remembered_account(steam_id: u64) -> Option<String> {
 /// ([`restore_login_later`]); Steam rewrites them on exit, so earlier would
 /// be undone.
 fn auto_login(steam_id: u64, offline: bool) -> Option<String> {
-    // Linux keeps AutoLoginUser in ~/.steam/registry.vdf, which we only
-    // read: Steam signs in to whichever account it remembers.
-    if !cfg!(windows) {
-        return None;
-    }
     let account = remembered_account(steam_id)?;
     let users_path = steam_config("loginusers.vdf")?;
     let config_path = steam_config("config.vdf");
@@ -2277,9 +2278,12 @@ fn auto_login(steam_id: u64, offline: bool) -> Option<String> {
     if offline {
         tracing::info!("asking Steam to start in its offline mode");
     }
-    let before_user = win::reg_string("Software\\Valve\\Steam", "AutoLoginUser");
-    if before_user.as_deref() != Some(account.as_str()) {
-        changes.auto_login_user = Some((before_user, account.clone()));
+    #[cfg(windows)]
+    {
+        let before_user = win::reg_string("Software\\Valve\\Steam", "AutoLoginUser");
+        if before_user.as_deref() != Some(account.as_str()) {
+            changes.auto_login_user = Some((before_user, account.clone()));
+        }
     }
     // Remember first, change second: a crash in between can only leave
     // nothing to undo. Refuse to mutate Steam's files if journaling fails.
@@ -2287,6 +2291,7 @@ fn auto_login(steam_id: u64, offline: bool) -> Option<String> {
         tracing::warn!("could not save Steam sign-in restore journal; skipping auto-login override: {e}");
         return None;
     }
+    #[cfg(windows)]
     win::set_string("Software\\Valve\\Steam", "AutoLoginUser", &account).ok()?;
     if new_users != users {
         let _ = std::fs::write(&users_path, new_users);
@@ -2916,6 +2921,33 @@ mod linux {
             return Err(format!("{} isn't installed completely", app.name));
         }
         Ok(Plan { option: windows.clone(), tool: Some(tool), steam_root: Some(root) })
+    }
+
+    /// Whether a native game ships the Steamworks SDK (`libsteam_api.so`,
+    /// usually under `<Game>_Data/Plugins/x86_64/`). Such a game expects a
+    /// running Steam for its saves, stats and achievements.
+    pub(super) fn uses_steam_api(install_dir: &Path) -> bool {
+        fn find(dir: &Path, depth: usize, budget: &mut usize) -> bool {
+            let Ok(entries) = std::fs::read_dir(dir) else { return false };
+            let mut subdirs = Vec::new();
+            for e in entries.flatten() {
+                if *budget == 0 {
+                    return false;
+                }
+                *budget -= 1;
+                let Ok(ft) = e.file_type() else { continue };
+                if ft.is_file() {
+                    if e.file_name().to_string_lossy().eq_ignore_ascii_case("libsteam_api.so") {
+                        return true;
+                    }
+                } else if ft.is_dir() && depth > 1 {
+                    subdirs.push(e.path());
+                }
+            }
+            subdirs.into_iter().any(|p| find(&p, depth - 1, budget))
+        }
+        let mut budget = 4096usize;
+        find(install_dir, 5, &mut budget)
     }
 
     /// A Windows program (by extension, or a PE file's "MZ")?
@@ -3694,6 +3726,41 @@ mod tests {
         assert_eq!(regular, LaunchMode::HeadlessHost { steam_drm: false });
         assert_eq!(protected, LaunchMode::HeadlessHost { steam_drm: false });
         assert_eq!(fallback, LaunchMode::OfficialSteam { anti_cheat: "Valve Anti-Cheat".into() });
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn native_game_with_steamworks_falls_back_to_official_client() {
+        let dir = std::env::temp_dir().join(format!("aurora-native-steamworks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("game"), b"").unwrap();
+        let app = OwnedApp {
+            app_id: 4_000_000_223,
+            launch: vec![model::LaunchOption { executable: "game".into(), os_list: "linux".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        // Without Steamworks a native game starts on its own.
+        assert_eq!(mode_with_host(&app, &dir, 0, false), LaunchMode::NoSteam { reason: "Native Linux version".into() });
+        assert!(!linux::uses_steam_api(&dir));
+
+        // Unity-style plugin layout: <Game>_Data/Plugins/x86_64/libsteam_api.so.
+        let plugins = dir.join("Game_Data").join("Plugins").join("x86_64");
+        std::fs::create_dir_all(&plugins).unwrap();
+        std::fs::write(plugins.join("libsteam_api.so"), b"").unwrap();
+        assert!(linux::uses_steam_api(&dir));
+        assert_eq!(mode_with_host(&app, &dir, 0, false), LaunchMode::OfficialSteam { anti_cheat: "Steam for Linux".into() });
+        // With the headless host available it still runs there, not through the official client.
+        assert_eq!(mode_with_host(&app, &dir, 0, true), LaunchMode::HeadlessHost { steam_drm: false });
+
+        // A copy buried too deep is not a shipped plugin.
+        let deep = dir.join("a").join("b").join("c").join("d").join("e");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("libsteam_api.so"), b"").unwrap();
+        std::fs::remove_file(plugins.join("libsteam_api.so")).unwrap();
+        assert!(!linux::uses_steam_api(&dir));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
