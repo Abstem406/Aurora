@@ -115,17 +115,38 @@ pub fn paint(ctx: &Context, enabled: bool) {
         request_capture(ctx, depth);
     }
     let Some(&base) = layers.first() else { return };
-    let painter = ctx.layer_painter(LayerId::new(Order::Middle, Id::unique("aurora-frost")));
     let radius = ctx.global_style().visuals.window_corner_radius.nw as f32;
-    for (i, rect) in rects.iter().enumerate() {
+    // The first menu sits over the app: one frost layer below all Foreground
+    // areas is enough for it.
+    let painter = ctx.layer_painter(LayerId::new(Order::Middle, Id::unique("aurora-frost")));
+    let texture0 = layers.first().copied().unwrap_or(base);
+    paint_rounded(&painter, texture0, content, rects[0].1, radius);
+    // Submenus can overlap earlier menus; their blurred backdrop (taken with
+    // the menus below) must sit *between* the parent menu and the submenu, not
+    // below every menu. Paint it in its own Foreground area and place it right
+    // above the previous menu with `set_sublayer`.
+    for i in 1..rects.len() {
+        let (parent, _) = rects[i - 1];
+        let (_, rect) = rects[i];
         let texture = layers.get(i).copied().unwrap_or(base);
-        paint_rounded(&painter, texture, content, *rect, radius);
+        let frost_id = Id::unique(("aurora-frost-fg", i));
+        let layer = LayerId::new(Order::Foreground, frost_id);
+        egui::Area::new(frost_id)
+            .order(Order::Foreground)
+            .fixed_pos(content.min)
+            .constrain(false)
+            .interactable(false)
+            .show(ctx, |ui| {
+                let (full, _) = ui.allocate_exact_size(content.size(), egui::Sense::hover());
+                paint_rounded(&ui.painter_at(full), texture, content, rect, radius);
+            });
+        ctx.set_sublayer(parent, layer);
     }
 }
 
 /// Foreground popup areas (menus, combos) that should get a frosted backdrop,
 /// skipping full-screen lightboxes.
-fn popup_rects(ctx: &Context, content: Rect) -> Vec<Rect> {
+fn popup_rects(ctx: &Context, content: Rect) -> Vec<(LayerId, Rect)> {
     let mut rects = Vec::new();
     // Back to front, like egui paints them: a submenu comes after its parent.
     let layers: Vec<LayerId> = ctx.memory(|m| {
@@ -155,7 +176,7 @@ fn popup_rects(ctx: &Context, content: Rect) -> Vec<Rect> {
         if rect.width() >= content.width() * 0.9 && rect.height() >= content.height() * 0.9 {
             continue;
         }
-        rects.push(rect.expand(1.0).intersect(content));
+        rects.push((layer, rect.expand(1.0).intersect(content)));
     }
     rects
 }
@@ -379,7 +400,7 @@ mod tests {
             let content = ctx.content_rect();
             let rects = popup_rects(&ctx, content);
             assert_eq!(rects.len(), 1, "{rects:?}");
-            assert!((rects[0].width() - 182.0).abs() < 2.0, "{:?}", rects[0]);
+            assert!((rects[0].1.width() - 182.0).abs() < 2.0, "{:?}", rects[0].1);
         });
         output.textures_delta.clear();
     }
