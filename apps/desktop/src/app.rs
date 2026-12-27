@@ -234,6 +234,8 @@ struct AntiCheatNotice {
     skip_cloud: bool,
 }
 
+type SceneKey = (bool, String, Option<String>, bool, bool);
+
 pub struct SteamApp {
     pub(crate) _rt: tokio::runtime::Runtime,
     pub client: Client,
@@ -1898,6 +1900,20 @@ impl eframe::App for SteamApp {
         }
         // Frost the app content behind context menus, popups and dialogs (the
         // compositor blur only reaches the desktop behind the window).
+        let scene = (signed_in_now, self.prefs.page.clone(), self.current_arg.clone(), self.bigpicture.active, mode == WindowMode::Splash);
+        let scene_id = egui::Id::unique("aurora-frost-scene");
+        let scene_changed = ctx.data(|d| d.get_temp::<SceneKey>(scene_id) != Some(scene.clone()));
+        if scene_changed {
+            ctx.data_mut(|d| d.insert_temp(scene_id, scene));
+            ui::frost::invalidate();
+        }
+        if ctx.input(|i| {
+            i.pointer.any_click()
+                || i.smooth_scroll_delta != egui::Vec2::ZERO
+                || i.events.iter().any(|e| matches!(e, egui::Event::Text(_) | egui::Event::Key { pressed: true, .. }))
+        }) {
+            ui::frost::invalidate();
+        }
         ui::frost::paint(&ctx, self.prefs.window_blur);
     }
 

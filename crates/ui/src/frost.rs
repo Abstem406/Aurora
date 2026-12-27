@@ -15,10 +15,10 @@
 
 use egui::{Color32, ColorImage, Context, Id, LayerId, Order, Pos2, Rect, TextureHandle, TextureOptions};
 
-const REFRESH: std::time::Duration = std::time::Duration::from_millis(500);
+const REFRESH: std::time::Duration = std::time::Duration::from_millis(250);
 /// Refresh the clean backdrop occasionally while no menu is open, so it
 /// follows screen changes (sign-in -> library) without screenshotting often.
-const CLEAN_REFRESH: std::time::Duration = std::time::Duration::from_secs(10);
+const CLEAN_REFRESH: std::time::Duration = std::time::Duration::from_secs(5);
 const TARGET_W: usize = 420;
 
 struct Cache {
@@ -29,13 +29,24 @@ struct Cache {
     /// A popup was on screen last frame, so the next clean frame should be
     /// captured for the next time one opens.
     had_popup: bool,
+    /// The app changed (page, sign-in, click, scroll): refresh the copy as
+    /// soon as no popup is on screen.
+    dirty: bool,
 }
 
 static CACHE: std::sync::Mutex<Cache> =
-    std::sync::Mutex::new(Cache { texture: None, pending: false, last_request: None, captures: 0, had_popup: false });
+    std::sync::Mutex::new(Cache { texture: None, pending: false, last_request: None, captures: 0, had_popup: false, dirty: true });
 
 /// Kept for callers; menus no longer need a frame-wide modal notice.
 pub fn note_modal(_ctx: &Context) {}
+
+/// The app content changed (sign-in, page/game switch, click, scroll): take a
+/// fresh clean copy on the next frame without a popup.
+pub fn invalidate() {
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.dirty = true;
+    }
+}
 
 /// Paint the frosted backdrop under in-window popups, or keep the copy fresh.
 pub fn paint(ctx: &Context, enabled: bool) {
@@ -56,8 +67,9 @@ pub fn paint(ctx: &Context, enabled: bool) {
         let should_capture = {
             let mut cache = CACHE.lock().unwrap();
             let old = cache.last_request.is_none_or(|t| t.elapsed() >= CLEAN_REFRESH);
-            if cache.had_popup || cache.texture.is_none() || old {
+            if cache.had_popup || cache.texture.is_none() || old || cache.dirty {
                 cache.had_popup = false;
+                cache.dirty = false;
                 true
             } else {
                 false
@@ -89,9 +101,18 @@ fn popup_rects(ctx: &Context, content: Rect) -> Vec<Rect> {
         }
         // Popup menus are egui Areas: their rect lives in the areas memory
         // (the area's response id is `id.with("move")`, not the layer id).
+        // Not popups: the window's invisible resize handles and transient
+        // notifications (toasts).
+        if layer.id == Id::unique("toasts") || layer.id == Id::unique("library-drag-game-preview") {
+            continue;
+        }
         let Some(area) = ctx.memory(|m| m.area_rect(layer.id)) else { continue };
         let rect = area.intersect(content);
         if !rect.is_positive() || !rect.is_finite() {
+            continue;
+        }
+        // Thin edge strips are resize handles; menus are never this small.
+        if rect.width() < 24.0 || rect.height() < 24.0 {
             continue;
         }
         // Full-screen lightboxes are not menus; painting an opaque copy of the
