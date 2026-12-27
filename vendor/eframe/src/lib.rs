@@ -615,3 +615,32 @@ impl core::fmt::Display for Error {
 
 /// Short for `Result<T, eframe::Error>`.
 pub type Result<T = (), E = Error> = core::result::Result<T, E>;
+
+// ---------------------------------------------------------------------------
+// Polygon fork: per-viewport native window hook (used by Aurora to request
+// compositor blur on its separate windows: game Properties, Friends & Chat…).
+// ---------------------------------------------------------------------------
+
+use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
+
+type ViewportWindowHook = Box<dyn Fn(egui::ViewportId, Option<(RawDisplayHandle, RawWindowHandle)>)>;
+
+thread_local! {
+    static VIEWPORT_WINDOW_HOOK: std::cell::RefCell<Option<ViewportWindowHook>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Install a callback run on the UI thread whenever a native child viewport
+/// window is created (`Some` handles) or goes away (`None`). The root viewport
+/// is not reported.
+pub fn set_viewport_window_hook(cb: impl Fn(egui::ViewportId, Option<(RawDisplayHandle, RawWindowHandle)>) + 'static) {
+    VIEWPORT_WINDOW_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(cb)));
+}
+
+/// Report a new native window for a child viewport.
+pub(crate) fn notify_viewport_window(id: egui::ViewportId, handles: Option<(RawDisplayHandle, RawWindowHandle)>) {
+    VIEWPORT_WINDOW_HOOK.with(|h| {
+        if let Some(cb) = &*h.borrow() {
+            cb(id, handles);
+        }
+    });
+}

@@ -9,6 +9,15 @@
 use eframe::Frame;
 
 #[cfg(target_os = "linux")]
+use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
+#[cfg(target_os = "linux")]
+use std::cell::RefCell;
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(target_os = "linux")]
 mod wayland;
 #[cfg(target_os = "linux")]
 mod x11;
@@ -110,6 +119,24 @@ impl Blur {
         self.initialized = false;
     }
 
+    /// Build a blur for a raw native window (child viewport windows).
+    #[cfg(target_os = "linux")]
+    fn from_raw(display: RawDisplayHandle, window: RawWindowHandle) -> Option<Self> {
+        use raw_window_handle::RawWindowHandle as R;
+        let mut blur = Self { wayland: None, x11: None, initialized: false, window_ptr: 0 };
+        match (display, window) {
+            (RawDisplayHandle::Wayland(display), R::Wayland(window)) => {
+                blur.wayland = wayland::Blur::new(display, window);
+            }
+            (RawDisplayHandle::Xlib(display), R::Xlib(window)) => {
+                blur.x11 = x11::Blur::new(display, window);
+            }
+            _ => return None,
+        }
+        blur.initialized = true;
+        Some(blur)
+    }
+
     /// Enable or disable the compositor blur for the window. Cheap to call
     /// every frame; no-op when the compositor has no background-effect support
     /// or on platforms without a backend.
@@ -128,4 +155,56 @@ impl Blur {
         #[cfg(not(target_os = "linux"))]
         let _ = enabled;
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// Child windows (game Properties, Friends & Chat, overlay): eframe creates
+// each egui viewport as its own native window, so the compositor blur must be
+// requested on that window's surface too. The hook reports raw window handles
+// as those windows come and go.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static VIEWPORT_BLURS: RefCell<HashMap<egui::ViewportId, Blur>> = RefCell::new(HashMap::new());
+}
+
+#[cfg(target_os = "linux")]
+static VIEWPORT_BLUR_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Install the eframe hook that attaches compositor blur to child windows.
+/// Call once on the UI thread before starting the event loop.
+#[cfg(target_os = "linux")]
+pub fn install_viewport_blur_hook() {
+    eframe::set_viewport_window_hook(|id, handles| {
+        VIEWPORT_BLURS.with(|blurs| {
+            let mut blurs = blurs.borrow_mut();
+            if let Some(mut old) = blurs.remove(&id) {
+                old.release();
+            }
+            if let Some((display, window)) = handles
+                && let Some(mut blur) = Blur::from_raw(display, window)
+            {
+                blur.set_enabled(VIEWPORT_BLUR_ENABLED.load(Ordering::Relaxed));
+                blurs.insert(id, blur);
+            }
+        });
+    });
+}
+
+/// Update the blur state of every open child window (same setting as the main
+/// window: "Window background blur" and not hidden/maximized rules).
+pub fn set_viewports_enabled(enabled: bool) {
+    #[cfg(target_os = "linux")]
+    {
+        VIEWPORT_BLUR_ENABLED.store(enabled, Ordering::Relaxed);
+        VIEWPORT_BLURS.with(|blurs| {
+            for blur in blurs.borrow_mut().values_mut() {
+                blur.set_enabled(enabled);
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = enabled;
 }

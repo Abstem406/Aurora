@@ -1500,10 +1500,11 @@ impl eframe::App for SteamApp {
         if self.window_blur.is_none() && attached {
             self.window_blur = Some(crate::window_effects::Blur::new(frame));
         }
+        let want_blur = self.prefs.window_blur && !ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false)) && !self.hidden;
         if let Some(blur) = &mut self.window_blur {
-            let square = ctx.input(|i| i.viewport().maximized.unwrap_or(false) || i.viewport().fullscreen.unwrap_or(false));
-            blur.set_enabled(self.prefs.window_blur && !square && !self.hidden);
+            blur.set_enabled(want_blur);
         }
+        crate::window_effects::set_viewports_enabled(want_blur);
         self.sync_theme_state(&ctx);
         self.autoscroll.paint(&ctx, self.prefs.theme.accent);
         if self.applied_zoom != self.prefs.zoom {

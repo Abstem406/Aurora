@@ -69,6 +69,8 @@ fn main() -> eframe::Result {
         crash::mark_running();
     }
 
+    #[cfg(target_os = "linux")]
+    window_effects::install_viewport_blur_hook();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(i18n::BRAND)

@@ -19,7 +19,7 @@ use glutin::{
     prelude::{GlDisplay as _, PossiblyCurrentGlContext as _},
     surface::GlSurface as _,
 };
-use raw_window_handle::HasWindowHandle as _;
+use raw_window_handle::{HasDisplayHandle as _, HasWindowHandle as _, RawDisplayHandle, RawWindowHandle};
 use winit::{
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
     window::{Window, WindowId},
@@ -1973,6 +1973,14 @@ impl GlutinWindowContext {
             viewport.info = viewport_info;
             viewport.window.insert(window)
         };
+        if new_window && viewport_id != ViewportId::ROOT {
+            let handles = window
+                .display_handle()
+                .ok()
+                .zip(window.window_handle().ok())
+                .map(|(d, w)| (d.as_raw(), w.as_raw()));
+            crate::notify_viewport_window(viewport_id, handles);
+        }
 
         viewport.egui_winit.get_or_insert_with(|| {
             create_winit_state(
@@ -2155,6 +2163,15 @@ impl GlutinWindowContext {
         }
 
         // GC old viewports
+        let gone: Vec<ViewportId> = self
+            .viewports
+            .keys()
+            .filter(|id| **id != ViewportId::ROOT && !viewport_output.contains_key(id))
+            .copied()
+            .collect();
+        for id in gone {
+            crate::notify_viewport_window(id, None);
+        }
         self.viewports
             .retain(|id, _| viewport_output.contains_key(id));
         self.viewport_from_window
@@ -2349,6 +2366,9 @@ fn initialize_or_update_viewport<'a>(
                     ids.this,
                     viewport.builder.title
                 );
+                if viewport.window.is_some() && ids.this != ViewportId::ROOT {
+                    crate::notify_viewport_window(ids.this, None);
+                }
                 viewport.gl_surface = None;
                 viewport.egui_winit = None;
                 viewport.window = None;
